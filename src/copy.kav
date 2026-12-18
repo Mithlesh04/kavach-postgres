@@ -1,0 +1,130 @@
+// COPY, PostgreSQL's fast way to load and read many rows: the statements,
+// rows in COPY's text format both ways, and the client's methods.
+
+use std.json
+use std.net
+use pg.{Client, PgError, Query, Step}
+use wire
+use values
+use read
+
+extend Client {
+    /// Loads `rows` into `table`'s `columns` with COPY, PostgreSQL's fast
+    /// way to load many rows, and gives how many it loaded.
+    pub fn copy_in(self, table: String, columns: [String], rows: [[Json]]) -> Int ! PgError uses Net {
+        try names_ok(table, columns)
+        if rows.any(r => r.len() != columns.len()) {
+            fail PgError.Invalid(problems: [LiteralProblem(at: 0, length: 1, message: "a row whose length isn't the columns'")])
+        }
+        const sql = statement(table, columns)
+        if not self.cache.off() {
+            const _ = try self.prepare(sql)
+        }
+        self.link.stage(data(rows))
+        (try self.run(sql, [])).changed()
+    }
+
+    /// Reads `table`'s `columns` with COPY, PostgreSQL's fast way to read
+    /// many rows: each row's values as text, as the server wrote them,
+    /// `none` for NULL. The answer is bounded by `Settings.max_result`.
+    pub fn copy_out(self, table: String, columns: [String]) -> [[String?]] ! PgError uses Net {
+        try names_ok(table, columns)
+        const answers = try self.run_steps([Step(sql: Query.of(statement_out(table, columns)))], true)
+        const text = read.join(answers[0].data()).text() ?? fail PgError.Protocol(reason: "COPY data that isn't UTF-8")
+        rows_of(text)
+    }
+}
+
+/// Refuses an empty name, or one with a NUL.
+fn names_ok(table: String, columns: [String]) ! PgError {
+    if table.is_empty() or table.contains(`\u{0}`) or columns.is_empty() or columns.any(n => n.contains(`\u{0}`) or n.is_empty()) {
+        fail PgError.Invalid(problems: [LiteralProblem(at: 0, length: 1, message: "an empty table or column name, no columns, or a NUL in a name")])
+    }
+}
+
+/// The COPY statement that reads `table`'s `columns`, every name quoted.
+pub(out) fn statement_out(table: String, columns: [String]) -> String
+    require not table.contains(`\u{0}`) and not columns.any(c => c.contains(`\u{0}`))
+    example statement_out("orders", ["item"]) == `copy "orders" ("item") to stdout`
+{
+    `copy {wire.quote_name(table)} ({columns.map(c => wire.quote_name(c)).join(", ")}) to stdout`
+}
+
+/// COPY text read back: one row per line, values apart by tabs.
+pub(out) fn rows_of(text: String) -> [[String?]]
+    example rows_of(`1\ta\\tb\n2\t\\N\n`) == [["1", `a\tb`], ["2", none]]
+    example rows_of("") == []
+{
+    let out: [[String?]] = []
+    for line in text.split(`\n`) {
+        if not line.is_empty() {
+            out.push(line.split(`\t`).map(f => unescape(f)))
+        }
+    }
+    out
+}
+
+/// One value from COPY's text format: `\N` is NULL; `\t`, `\n`, `\r`,
+/// `\b`, `\f`, `\v` are those characters, and a backslash before anything
+/// else stands for that character. (The server writes no other escapes.)
+pub(out) fn unescape(field: String) -> String?
+    example unescape("\N") == none
+    example unescape("a\\b\nc") == `a\\b\nc`
+    example unescape("plain") == "plain"
+{
+    if field == "\N" {
+        return none
+    }
+    if not field.contains("\") {
+        return field
+    }
+    let out = ""
+    let escaped = false
+    for c in field.chars() {
+        if escaped {
+            out += if c == 't' { `\t` } else if c == 'n' { `\n` } else if c == 'r' { `\u{d}` } else if c == 'b' { `\u{8}` } else if c == 'f' { `\u{c}` } else if c == 'v' { `\u{b}` } else { `{c}` }
+            escaped = false
+        } else if c == '\\' {
+            escaped = true
+        } else {
+            out += `{c}`
+        }
+    }
+    out
+}
+
+/// The COPY statement for `table` and `columns`, every name quoted.
+pub(out) fn statement(table: String, columns: [String]) -> String
+    require not table.contains(`\u{0}`) and not columns.any(c => c.contains(`\u{0}`))
+    example statement("orders", ["item", "qty"]) == `copy "orders" ("item", "qty") from stdin`
+{
+    `copy {wire.quote_name(table)} ({columns.map(c => wire.quote_name(c)).join(", ")}) from stdin`
+}
+
+/// One value in COPY's text format: `\N` for NULL; backslash, tab, new
+/// line and carriage return escaped.
+pub(out) fn field(v: Json) -> String
+    example field(json.of(none)) == "\N"
+    example field(json.of(`a\tb\nc\\d`)) == "a\tb\nc\\d"
+    example field(json.of(42)) == "42"
+{
+    // A list goes as JSON text, for a json or jsonb column, as before.
+    const text = values.param(v, 3802) ?? return "\N"
+    let out = ""
+    for c in text.chars() {
+        out += if c == '\\' { "\\" } else if c == '\t' { `\\t` } else if c == '\n' { `\\n` } else if Int(c) == 13 { `\\r` } else { `{c}` }
+    }
+    out
+}
+
+/// `rows` as COPY data messages, one per row: fields apart by tabs, each
+/// line ended by a new line.
+pub(out) fn data(rows: [[Json]]) -> Bytes {
+    let parts: [Bytes] = []
+    for row in rows {
+        const line = `{row.map(v => field(v)).join(`\t`)}\n`.bytes()
+        parts.push("d".bytes() + wire.int32(line.len() + 4) + line)
+    }
+    parts.push("c".bytes() + wire.int32(4))
+    read.join(parts)
+}

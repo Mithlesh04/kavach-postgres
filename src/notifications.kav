@@ -1,0 +1,31 @@
+// LISTEN and NOTIFY: messages between programs through the database.
+
+use std.json
+use std.net
+use pg.{Client, PgError, Script, sql}
+use wire
+use wire.{Note}
+use errors
+
+extend Client {
+    /// Starts listening on `channel`: `NOTIFY` messages to it arrive in
+    /// `wait`. Keep a listening connection out of a pool, whose reset
+    /// stops all listening.
+    pub fn listen(self, channel: String) ! PgError uses Net {
+        if channel.contains(`\u{0}`) or channel.is_empty() {
+            fail PgError.Invalid(problems: [LiteralProblem(at: 0, length: 1, message: "a channel name that is empty or holds a NUL")])
+        }
+        try self.script(Script.of(`listen {wire.quote_name(channel)}`))
+    }
+
+    /// Sends `payload` to everyone listening on `channel`.
+    pub fn notify(self, channel: String, payload: String) ! PgError uses Net {
+        const _ = try self.exec(sql"select pg_notify($1, $2)", [json.of(channel), json.of(payload)])
+    }
+
+    /// The notifications that came, waiting up to `within` for one when
+    /// none has yet.
+    pub fn wait(self, within: Duration) -> [Note] ! PgError uses Net {
+        self.link.wait(within) catch e => fail errors.from_link(e)
+    }
+}

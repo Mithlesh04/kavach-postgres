@@ -1,0 +1,135 @@
+// The server certificate's hash for SCRAM channel binding
+// (`tls-server-end-point`, RFC 5929 section 4.1): the hash its signature
+// uses, SHA-256 when that is MD5 or SHA-1. Reads only as much DER as it
+// needs: the certificate's signature algorithm. Pure.
+
+use std.crypto
+
+/// One DER element: its tag, and where its content starts and ends.
+type Element {
+    tag: Int
+    from: Int
+    end: Int
+}
+
+/// The DER element at `at` in `der`, if one is whole there. Lengths up to
+/// three bytes long: a certificate is never 16 MB.
+fn element(der: Bytes, at: Int) -> Element?
+    require at >= 0 and at <= der.len()
+{
+    if at + 2 > der.len() {
+        return none
+    }
+    const first = Int(der[at + 1])
+    let from = at + 2
+    let length = first
+    if first >= 0x80 {
+        const n = first - 0x80
+        if n < 1 or n > 3 or at + 2 + n > der.len() {
+            return none
+        }
+        length = 0
+        for i in 0..n {
+            length = length * 256 + Int(der[at + 2 + i])
+        }
+        from = at + 2 + n
+    }
+    if from + length > der.len() {
+        return none
+    }
+    Element(tag: Int(der[at]), from: from, end: from + length)
+}
+
+/// A certificate whose signature algorithm is `alg` (its DER), with an
+/// empty body and signature: enough for the examples.
+fn sample(alg: [Int]) -> Bytes
+    require alg.len() < 100 and alg.all(n => n >= 0 and n <= 255)
+{
+    const inner = [[0x30, 0x00], [0x30, alg.len()], alg, [0x03, 0x01, 0x00]].flat_map(x => x)
+    Bytes([[0x30, inner.len()], inner].flat_map(x => x).map(n => UInt8(n)))
+}
+
+/// The hash RFC 5929 names for the certificate `der`: `sha256`, `sha384`
+/// or `sha512`. None when the DER can't be read, or the signature names
+/// no single hash (RSASSA-PSS, Ed25519): then there is no binding.
+pub(out) fn end_point_hash(der: Bytes) -> String?
+    example end_point_hash(sample([0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02])) == "sha256"
+    example end_point_hash(sample([0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03])) == "sha384"
+    example end_point_hash(sample([0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x05, 0x05, 0x00])) == "sha256"
+    example end_point_hash(sample([0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0D, 0x05, 0x00])) == "sha512"
+    example end_point_hash(sample([0x06, 0x03, 0x2B, 0x65, 0x70])) == none
+    example end_point_hash(Bytes([0x30, 0x05, 0x30])) == none
+{
+    const cert = element(der, 0) ?? return none
+    if cert.tag != 0x30 {
+        return none
+    }
+    const body = element(der, cert.from) ?? return none
+    const alg = element(der, body.end) ?? return none
+    if alg.tag != 0x30 or alg.end > cert.end {
+        return none
+    }
+    const oid = element(der, alg.from) ?? return none
+    if oid.tag != 0x06 or oid.end > alg.end {
+        return none
+    }
+    hash_named(der[oid.from:oid.end])
+}
+
+/// The hash a signature algorithm's OID names, for RFC 5929.
+fn hash_named(oid: Bytes) -> String? {
+    // 1.2.840.113549.1.1.n: RSA with MD5 (4), SHA-1 (5), SHA-256 (11),
+    // SHA-384 (12), SHA-512 (13).
+    const rsa = Bytes([0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01])
+    if oid.len() == 9 and oid[:8] == rsa {
+        const n = Int(oid[8])
+        if n == 4 or n == 5 or n == 11 {
+            return "sha256"
+        }
+        if n == 12 {
+            return "sha384"
+        }
+        if n == 13 {
+            return "sha512"
+        }
+        return none
+    }
+    // 1.2.840.10045.4.1: ECDSA with SHA-1; 1.2.840.10045.4.3.n: ECDSA with
+    // SHA-256 (2), SHA-384 (3), SHA-512 (4).
+    const ecdsa = Bytes([0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04])
+    if oid.len() == 7 and oid[:6] == ecdsa and Int(oid[6]) == 1 {
+        return "sha256"
+    }
+    if oid.len() == 8 and oid[:6] == ecdsa and Int(oid[6]) == 3 {
+        const n = Int(oid[7])
+        if n == 2 {
+            return "sha256"
+        }
+        if n == 3 {
+            return "sha384"
+        }
+        if n == 4 {
+            return "sha512"
+        }
+    }
+    none
+}
+
+/// The channel binding data for the certificate `der`: its hash, or none
+/// when there is no binding for it.
+pub(out) fn end_point(der: Bytes) -> Bytes?
+    example (end_point(sample([0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03])) ?? sample([])).len() == 48
+    example end_point(sample([0x05, 0x00])) == none
+{
+    const name = end_point_hash(der) ?? return none
+    if name == "sha256" {
+        return crypto.sha256(der)
+    }
+    if name == "sha384" {
+        return crypto.sha384(der)
+    }
+    if name == "sha512" {
+        return crypto.sha512(der)
+    }
+    none
+}

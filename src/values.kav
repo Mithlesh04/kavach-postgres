@@ -1,0 +1,246 @@
+// Turning result rows into JSON objects that `json.decode_value<T>` reads
+// into the caller's record, and query parameters into the protocol's text.
+
+use std.base64
+use std.json
+use wire.{Column}
+use arrays
+
+/// A column's text as JSON, by the column's type (its OID): booleans,
+/// whole numbers, floats, exact numerics (digits kept), JSON and JSONB;
+/// timestamps as ISO 8601 text, which `std.time`'s `DateTime` reads (dates
+/// and times of day already are); `bytea` as base64, which a `Bytes` field
+/// reads; anything else as text. SQL NULL is JSON null. A float's NaN and
+/// infinities stay text: JSON has no such numbers, and null would read as
+/// a missing value.
+pub(out) fn value(text: String?, oid: Int) -> Json
+    example value("t", 16) == json.of(true)
+    example value("42", 23) == json.of(42)
+    example value("12.50", 1700) == (json.parse("12.50") catch _ => json.of(0))
+    example value(none, 25) == json.of(none)
+    example value("hello", 25) == json.of("hello")
+    example value("{1,NULL,3}", 1007) == json.of([json.of(1), json.of(none), json.of(3)])
+    example value("NaN", 701) == json.of("NaN")
+    example value("-Infinity", 700) == json.of("-Infinity")
+    example value("\x6869", 17) == json.of("aGk=")
+{
+    const t = text ?? return json.of(none)
+    if oid == 25 or oid == 1043 {
+        return json.of(t)
+    }
+    if oid == 23 or oid == 20 or oid == 21 or oid == 26 {
+        return json.of(Int(t) catch _ => return json.of(t))
+    }
+    if oid == 16 {
+        return json.of(t == "t")
+    }
+    if oid == 701 or oid == 700 {
+        if t == "NaN" or t == "Infinity" or t == "-Infinity" {
+            return json.of(t)
+        }
+        return json.of(Float(t) catch _ => return json.of(t))
+    }
+    if oid == 1700 or oid == 3802 or oid == 114 {
+        return json.parse(t) catch _ => json.of(t)
+    }
+    if oid == 1114 or oid == 1184 {
+        return json.of(iso_timestamp(t))
+    }
+    if oid == 17 {
+        return json.of(bytea_base64(t))
+    }
+    if let elem = arrays.element(oid) {
+        return arrays.parse(t, e => value(e, elem)) ?? json.of(t)
+    }
+    json.of(t)
+}
+
+/// PostgreSQL's ISO timestamp text (DateStyle ISO, which pg sets) as ISO
+/// 8601: `T` between the date and the time, and an offset of whole hours
+/// given its minutes (`+05` is `+05:00`). Other text (`infinity`, a date
+/// BC, a year past 9999) is kept, so reading it into a `DateTime` fails
+/// with a clear problem.
+pub(out) fn iso_timestamp(t: String) -> String
+    example iso_timestamp("2024-01-02 03:04:05.123456+00") == "2024-01-02T03:04:05.123456+00:00"
+    example iso_timestamp("2024-01-02 03:04:05") == "2024-01-02T03:04:05"
+    example iso_timestamp("2024-01-02 03:04:05+05:30") == "2024-01-02T03:04:05+05:30"
+    example iso_timestamp("2024-01-02 03:04:05-08") == "2024-01-02T03:04:05-08:00"
+    example iso_timestamp("infinity") == "infinity"
+    example iso_timestamp("0044-03-15 12:00:00 BC") == "0044-03-15 12:00:00 BC"
+{
+    if t.len() < 19 or t[10:11] != " " or t.ends_with(" BC") {
+        return t
+    }
+    const s = `{t[:10]}T{t[11:]}`
+    const n = s.len()
+    const sign = s[n - 3:n - 2]
+    if n >= 22 and (sign == "+" or sign == "-") {
+        return `{s}:00`
+    }
+    s
+}
+
+/// A row as a JSON object, by column name.
+pub(out) fn row(columns: [Column], values: [String?]) -> Json
+    require columns.len() == values.len()
+{
+    let doc: {String: Json} = {:}
+    for (i, c) in columns.enumerate() {
+        if not doc.contains_key(c.name) {
+            doc[c.name] = value(values[i], c.type_oid)
+        }
+    }
+    json.of(doc)
+}
+
+/// A query parameter as the protocol's text, for a parameter of type
+/// `oid` (0 when the type isn't known): `none` for SQL NULL. A list is a
+/// PostgreSQL array (`{1,2}`), unless the parameter is `json` or `jsonb`,
+/// which take JSON text, as objects always do.
+pub(out) fn param(v: Json, oid: Int = 0) -> String?
+    example param(json.of("pen")) == "pen"
+    example param(json.of(2)) == "2"
+    example param(json.of(true)) == "true"
+    example param(json.of(none)) == none
+    example param(json.of([1, 2])) == `\{"1","2"}`
+    example param(json.of([json.of(`a "b"`), json.of(none)]), 1009) == `\{"a \\"b\\"",NULL}`
+    example param(json.of([1, 2]), 3802) == "[1,2]"
+    example param(json.of("aGk="), 17) == "\x6869"
+    example param(json.of([json.of("aGk="), json.of(none)]), 1001) == `\{"\\\\x6869",NULL}`
+{
+    if v.is_null() {
+        return none
+    }
+    if let t = v.text() {
+        return if oid == 17 { bytea_hex(t) } else { t }
+    }
+    if let b = v.bool() {
+        return if b { "true" } else { "false" }
+    }
+    if let items = v.list() {
+        if oid != 114 and oid != 3802 {
+            return array_literal(items, arrays.element(oid) ?? 0)
+        }
+    }
+    json.stringify(v, 0)
+}
+
+/// A list as a PostgreSQL array literal: each element quoted, with `"`
+/// and `\` escaped; NULL for none; a nested list as a nested array.
+/// `elem` is the type of the elements, 0 when it isn't known.
+fn array_literal(items: [Json], elem: Int) -> String {
+    let parts: [String] = []
+    for e in items {
+        if e.is_null() {
+            parts.push("NULL")
+        } else if let inner = e.list() {
+            parts.push(array_literal(inner, elem))
+        } else {
+            const text = param(e, elem) ?? ""
+            parts.push(`"{text.replace("\", "\\").replace(`"`, `\\"`)}"`)
+        }
+    }
+    `\{{parts.join(",")}}`
+}
+
+/// `bytea` text as PostgreSQL sends it (`\x`, then two hex digits a
+/// byte) as base64, which `decode<T>` reads into a `Bytes` field. Other
+/// text is kept as it came.
+pub(out) fn bytea_base64(t: String) -> String
+    example bytea_base64("\x6869") == "aGk="
+    example bytea_base64("\x00FF") == "AP8="
+    example bytea_base64("\x") == ""
+    example bytea_base64("hi") == "hi"
+    example bytea_base64("\x6g") == "\x6g"
+{
+    const b = t.bytes()
+    if not t.starts_with("\x") or b.len() % 2 != 0 {
+        return t
+    }
+    let out: [UInt8] = []
+    let i = 2
+    while i < b.len() {
+        const high = nibble(b[i]) ?? return t
+        const low = nibble(b[i + 1]) ?? return t
+        out.push(UInt8(high * 16 + low))
+        i += 2
+    }
+    base64.encode(Bytes(out))
+}
+
+/// A `bytea` parameter's base64 text, as `json.of` gives a `Bytes`, as
+/// PostgreSQL's `\x` hex. Text that isn't base64 is sent as written, so
+/// hex text (`\x6869`) works too.
+pub(out) fn bytea_hex(t: String) -> String
+    example bytea_hex("aGk=") == "\x6869"
+    example bytea_hex("AP8") == "\x00ff"
+    example bytea_hex("-_8=") == "\xfbff"
+    example bytea_hex("") == "\x"
+    example bytea_hex("\x6869") == "\x6869"
+{
+    const data = from_base64(t) ?? return t
+    const digits = "0123456789abcdef"
+    let parts = ["\x"]
+    for byte in data.to_list() {
+        const n = Int(byte)
+        parts.push(digits[n / 16:n / 16 + 1])
+        parts.push(digits[n % 16:n % 16 + 1])
+    }
+    parts.join("")
+}
+
+/// Whether `v`'s text depends on its parameter's type: a list (an array,
+/// or JSON for `json`), or text base64 reads (bytes, for `bytea`).
+pub(out) fn needs_type(v: Json) -> Bool
+    example needs_type(json.of([1])) == true
+    example needs_type(json.of("aGk=")) == true
+    example needs_type(json.of("pen")) == false
+    example needs_type(json.of(2)) == false
+{
+    if v.list() != none {
+        return true
+    }
+    if let t = v.text() {
+        return from_base64(t) != none
+    }
+    false
+}
+
+/// The bytes base64 `t` holds, in the standard or the URL-safe alphabet,
+/// as Kavach reads `Bytes` from JSON.
+fn from_base64(t: String) -> Bytes? {
+    const standard = base64.decode(t) catch _ => {
+        return base64.decode(t, url: true) catch _ => return none
+    }
+    standard
+}
+
+/// The value of a hex digit's byte, either case.
+fn nibble(byte: UInt8) -> Int?
+    example nibble(0x37) == 7
+    example nibble(0x66) == 15
+    example nibble(0x46) == 15
+    example nibble(0x67) == none
+{
+    const n = Int(byte)
+    if n >= 0x30 and n <= 0x39 {
+        return n - 0x30
+    }
+    if n >= 0x61 and n <= 0x66 {
+        return n - 0x57
+    }
+    if n >= 0x41 and n <= 0x46 {
+        return n - 0x37
+    }
+    none
+}
+
+/// How many rows a command tag says changed: its last word.
+pub(out) fn changed(tag: String) -> Int
+    example changed("INSERT 0 3") == 3
+    example changed("UPDATE 7") == 7
+    example changed("CREATE TABLE") == 0
+{
+    const words = tag.split(" ")
+    Int(words[words.len() - 1]) catch _ => 0
+}

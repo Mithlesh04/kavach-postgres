@@ -1,0 +1,78 @@
+// Speed, measured as the research in docs/audit.md suggests: connecting
+// (SCRAM included), one tiny query after another, point lookups, many rows
+// at once, and a pool shared by tasks. Prints the numbers; checks nothing
+// but that the answers are right.
+
+use pg
+use pg.{sql, script}
+use pg.{Settings, PgError, Client}
+use std.json
+use std.time
+
+type One {
+    n: Int
+}
+
+type World {
+    id: Int
+    random_number: Int
+}
+
+fn rate(count: Int, started: Int) -> Int {
+    count * 1_000 / (time.monotonic_ms() - started).max(1)
+}
+
+fn lookups(p: pg.Pool, rounds: Int, seed: Int) -> Int ! PgError uses Net {
+    const db = try p.take()
+    let sum = 0
+    for i in 0..rounds {
+        const id = (seed * 7_919 + i * 104_729) % 10_000 + 1
+        const rows = db.query<World>(sql"select id, random_number from world where id = $1", [json.of(id)]) catch e => {
+            p.give(db)
+            fail e
+        }
+        sum += rows[0].id
+    }
+    p.give(db)
+    sum
+}
+
+pub fn run(secret password: String, db: Client, p: pg.Pool) ! PgError uses Net, Console {
+    let started = time.monotonic_ms()
+    for _ in 0..3 {
+        const c = try pg.connect(Settings(address: "127.0.0.1:55432", user: "kv", password: password, database: "kv", tls: false))
+        c.close()
+    }
+    print(`speed: connect with SCRAM: {(time.monotonic_ms() - started) / 3} ms each`)
+
+    const n = 2_000
+    started = time.monotonic_ms()
+    for _ in 0..n {
+        const _ = try db.query<One>(sql"select 1 as n", [])
+    }
+    print(`speed: select 1, one after another: {rate(n, started)} queries/s`)
+
+    const _ = try db.exec(sql"drop table if exists world")
+    const _ = try db.exec(sql"create table world (id int primary key, random_number int not null)")
+    const _ = try db.exec(sql"insert into world select i, (i * 31) % 10000 from generate_series(1, 10000) i")
+    started = time.monotonic_ms()
+    const sum = try lookups(p, 1_000, 1)
+    print(`speed: point lookup by id, one connection: {rate(1_000, started)} queries/s`)
+    assert sum > 0
+
+    started = time.monotonic_ms()
+    const rows = try db.query<One>(sql"select i as n from generate_series(1, $1) i", [json.of(50_000)])
+    print(`speed: 50 000 rows into records: {rate(rows.len(), started)} rows/s`)
+    assert rows.len() == 50_000 and rows[49_999].n == 50_000
+
+    started = time.monotonic_ms()
+    let tasks: [Task<Int>] = []
+    for t in 0..8 {
+        tasks.push(spawn lookups(p, 250, t))
+    }
+    for t in tasks {
+        const _ = t.wait() catch e => panic(`{e}`)
+    }
+    print(`speed: point lookups, 8 tasks on a pool of 3: {rate(2_000, started)} queries/s`)
+    const _ = try db.exec(sql"drop table world")
+}

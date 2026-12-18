@@ -1,0 +1,13 @@
+# Build output and caches (spec 10.3)
+.kavach/
+# Fetched dependencies: kavach.lock is enough to fetch them again (spec 10.12)
+kavach_modules/
+# Secrets never go in the repository
+.env
+.env.*
+!.env.example
+# Editors and systems
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

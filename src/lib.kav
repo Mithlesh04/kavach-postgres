@@ -1,0 +1,383 @@
+// A PostgreSQL client in Kavach, on std.net. Safe by default:
+//   - values always travel apart from the SQL (extended protocol), so a
+//     value can't change the query; message lengths are checked before
+//     sending, so a huge value can't smuggle messages either;
+//   - TLS by default, asked for first (SSLRequest) or direct (ALPN checked);
+//   - SCRAM-SHA-256 only, every step in order, and the server must prove
+//     it knows the password (auth.kav);
+//   - queries are `sql"…"` literals, checked when the program is compiled
+//     (Kavach spec 10.15), so a value can't be pasted into one; errors
+//     point at the SQL (docs/decisions/0002-queries-checked-early.md);
+//   - time, memory and message size are bounded (docs/audit.md).
+// One `Client` is one connection, for one task at a time.
+//
+// This file holds the types and the package's functions. The methods live
+// beside it, in `extend` blocks: queries and batches (queries.kav),
+// notifications (notifications.kav), COPY (copy.kav), the pool (pooling.kav).
+// This file uses each of them, so the methods are there wherever the types
+// are, in programs too (Kavach spec 2.5).
+
+use std.crypto
+use std.json
+use std.net
+use wire
+use auth
+use values
+use lex
+use lex.{Token}
+use syntax
+use schema
+use server.{ServerError}
+use sql.pool as sql_pool
+use link
+use link.{Link}
+use tx
+use statements
+use statements.{Cache}
+use errors
+use migrations
+use migrations.{Migration}
+use dial
+use certs
+use queries
+use preparing
+use copy
+use notifications
+use pooling
+
+/// How to reach the database. The password is a secret: it can't be
+/// printed or logged.
+pub(out) type Settings {
+    pub address: String
+    pub user: String
+    pub secret password: String
+    pub database: String
+    pub application: String = "kavach"
+    /// `false` only for a database on the same machine or a private socket.
+    pub tls: Bool = true
+    /// Whether TLS starts at once (PostgreSQL 17's direct TLS), saving a
+    /// round trip on connecting. Off, pg asks for TLS first (SSLRequest),
+    /// which every server and pooler takes.
+    pub direct_tls: Bool = false
+    /// Certificate authorities to trust besides the public ones, as PEM
+    /// text: a company's own, which signed the server's certificate.
+    pub roots: String = ""
+    /// A client certificate (PEM) and its key, for a server that asks the
+    /// client to prove who it is (`clientcert` in `pg_hba.conf`).
+    pub cert: String = ""
+    pub secret key: String = ""
+    /// The longest a statement may run: the server cancels it then
+    /// (`statement_timeout`), and the client stops waiting a little later.
+    pub timeout: Duration = 30.seconds
+    /// The longest connecting may take.
+    pub connect_timeout: Duration = 10.seconds
+    /// How many prepared queries each connection keeps. 0 keeps none: each
+    /// query is sent whole every time, for a pooler that can't keep them.
+    pub statements: Int = 256
+    /// The most bytes one answer may hold: more fails, so a huge result
+    /// can't use up the memory.
+    pub max_result: Int = 268_435_456
+    /// How long a pool keeps using one connection: an older one is closed
+    /// and replaced, so servers behind a load balancer even out and a
+    /// leaking session doesn't live forever.
+    pub lifetime: Duration = 30.minutes
+    /// Whether the connection goes through a pooler in transaction mode,
+    /// such as PgBouncer: then the server's `statement_timeout` isn't
+    /// sent (the pooler would refuse it), a pool doesn't reset sessions
+    /// (the pooler shares server connections between transactions), and
+    /// `migrate` refuses (its lock needs one session).
+    pub via_pooler: Bool = false
+    /// Whether a pool resets a connection's session (settings, role, temp
+    /// tables, locks, LISTEN) before another task gets it.
+    pub reset: Bool = true
+    /// Whether signing in must bind the channel to the server's certificate
+    /// (SCRAM-SHA-256-PLUS), as libpq's `channel_binding=require`. Without
+    /// it, pg binds whenever the server offers it over TLS.
+    pub require_channel_binding: Bool = false
+    /// How long a connection may stay silent before the system checks
+    /// that the server is still there (TCP keepalive): it then probes
+    /// every third of this, and drops the connection after 3 probes with
+    /// no answer. So a server gone without a word (a crash, a firewall
+    /// forgetting the connection) is noticed. `0.ms` turns it off.
+    pub keepalive: Duration = 60.seconds
+    /// The path of the server's Unix socket on this machine, such as
+    /// `/var/run/postgresql/.s.PGSQL.5432`. When set, pg connects there
+    /// instead of `address`, without TLS (PostgreSQL offers none on a
+    /// socket), and the server can sign in by who runs the program
+    /// (`peer` in `pg_hba.conf`), with no password.
+    pub socket: String = ""
+}
+
+/// Why a database call failed. `Server` carries PostgreSQL's error: its
+/// SQLSTATE code (`23505` is a unique violation), message, hint and where
+/// in the SQL it is. `Invalid` lists what was found wrong with a query
+/// before it ran. `RolledBack`: a transaction was rolled back, not
+/// committed. `Busy`: every connection of a pool stayed taken for as long
+/// as `take` was told to wait. `Step`: statement `index` (from 0) of a
+/// batch failed, with `error`. The query's values are never in an error.
+pub(out) type PgError =
+    Network(error: NetError) |
+    Closed |
+    Protocol(reason: String) |
+    Auth(reason: String) |
+    Server(error: ServerError) |
+    Invalid(problems: [LiteralProblem]) |
+    RolledBack(reason: String) |
+    Migration(version: Int, name: String, reason: String) |
+    Decode(error: JsonError) |
+    Busy(waited: Duration) |
+    Step(index: Int, error: PgError)
+
+/// SQL, written as a `sql"…"` or `` sql`…` `` literal: checked when the
+/// program is compiled. In quotes it is raw, and values travel apart, as
+/// `$1`, `$2`, …; in backticks each `{…}` is a value that becomes `$1`,
+/// `$2`, … in the text and travels apart in `params` (spec 10.15).
+/// Outside pg, only a literal or `pg.dynamic` makes one.
+///
+/// ```kavach
+/// use pg.{sql}
+///
+/// const rows = try db.query<Order>(sql`select id, item from orders where owner = {owner}`)
+/// const same = try db.query<Order>(sql"select id, item from orders where owner = $1", [json.of(owner)])
+/// ```
+pub(out) type Query {
+    text: String
+    params: [Json] = []
+}
+
+/// SQL for PostgreSQL, checked when the program is compiled: its syntax
+/// always, and its tables and columns when the program keeps a
+/// `db/schema.sql`.
+pub(out) literal sql: Query check check_query param pg_param schema? "db/schema.sql" language "sql"
+
+/// SQL known only when the program runs: migrations read from files, a
+/// column chosen from a fixed list. `kavach audit` lists every call. Never
+/// pass it a user's text: values belong in `$1`, `$2`, ….
+pub(out) audited fn dynamic(text: String) -> Query {
+    Query(text: text)
+}
+
+/// Several statements, written as a `script"…"` literal: a schema, a
+/// migration. Checked when the program is compiled, as a `Query` is; it
+/// takes no parameters.
+pub(out) type Script {
+    text: String
+}
+
+/// SQL statements for PostgreSQL, run together by `db.script`.
+pub(out) literal script: Script check check_script language "sql"
+
+/// A script known only when the program runs: migrations read from files.
+/// `kavach audit` lists every call.
+pub(out) audited fn dynamic_script(text: String) -> Script {
+    Script(text: text)
+}
+
+/// One statement of a batch (`db.batch`): its SQL and its values.
+pub(out) type Step {
+    pub sql: Query
+    pub params: [Json] = []
+}
+
+/// What one statement gave back: its rows, as JSON objects by column
+/// name, and its command tag (`INSERT 0 3`). `changed` and `rows_as<T>`
+/// read them (queries.kav).
+pub(out) type Answer {
+    pub rows: [Json]
+    pub tag: String
+    copied: [Bytes] = []
+}
+
+/// One connection to the database.
+pub(out) type Client {
+    link: Link
+    cache: Cache
+    reset: Bool
+    pooler: Bool
+    settings: Settings
+    ids: Shared<[Int]>
+
+    fn send(self, data: Bytes) ! PgError uses Net {
+        self.link.send(data) catch e => fail errors.from_link(e)
+    }
+
+    /// Sends `data` and reads the answer. When the server takes longer
+    /// than allowed, it is asked to cancel the statement too.
+    fn exchange(self, data: Bytes) -> [wire.Backend] ! PgError uses Net {
+        self.link.exchange(data) catch e => {
+            if link.timed_out(e) {
+                self.cancel() catch _ => {}
+            }
+            fail errors.from_link(e)
+        }
+    }
+
+    /// Asks the server to stop the statement this connection is running;
+    /// it then fails with 57014. Any task holding the client may call it.
+    pub fn cancel(self) ! PgError uses Net {
+        const ids = self.ids.get()
+        if ids.len() == 2 {
+            try dial.cancel(self.settings, ids[0], ids[1])
+        }
+    }
+
+    /// Whether the connection is inside a transaction (`T`), inside one
+    /// that failed (`E`), or not (`I`), as the server last said; `X` once
+    /// the connection failed and can't be used again.
+    pub fn status(self) -> String {
+        self.link.status()
+    }
+
+    /// Whether this connection goes through a pooler (`Settings.via_pooler`).
+    pub fn via_pooler(self) -> Bool {
+        self.pooler
+    }
+
+    /// Says goodbye and closes the connection.
+    pub fn close(self) uses Net {
+        self.link.close()
+    }
+}
+
+/// Runs `work` in a transaction: committed when it succeeds, rolled back
+/// when it fails, or when a statement inside failed even if `work` caught
+/// the error. Inside another transaction, it is a savepoint, so only its
+/// own work is undone.
+///
+/// ```kavach
+/// const added = try pg.transaction(db, tx => {
+///     const _ = try tx.exec(sql"update stock set qty = qty - $1 where item = $2", [json.of(n), json.of(item)])
+///     try tx.exec(sql"insert into orders (item, qty) values ($1, $2)", [json.of(item), json.of(n)])
+/// })
+/// ```
+pub(out) fn transaction<T>(db: Client, work: fn(Client) -> T ! PgError uses Net) -> T ! PgError uses Net {
+    try tx.within<T>(db, work)
+}
+
+/// A pool of connections, shared by every task of a program, on every
+/// core. `take` one, use it, and `give` it back (pooling.kav).
+pub(out) type Pool {
+    inner: sql_pool.Pool<Client, PgError>
+}
+
+/// A pool of up to `size` connections to the database `s` names. One is
+/// opened at once, so wrong settings fail at start, not at the first query.
+pub(out) fn pool(s: Settings, size: Int = 10) -> Pool ! PgError uses Net
+    require size >= 1 and size <= 10_000
+{
+    const p = Pool(inner: sql_pool.make<Client, PgError>(size, () => try connect(s), db => alive(db), db => reusable(db), db => db.close()))
+    p.give(try p.take())
+    p
+}
+
+/// Whether a pooled connection still works before a task gets it. One
+/// that sat idle over a second is asked first, with an empty query: the
+/// server may have restarted, or closed it, meanwhile.
+fn alive(db: Client) -> Bool uses Net {
+    if db.link.quiet_ms() < 1_000 {
+        return true
+    }
+    const _ = db.link.exchange(wire.query(""), extended: false, within: 5.seconds) catch _ => return false
+    db.status() == "I"
+}
+
+/// Whether `db` can go back to a pool. A transaction left open is rolled
+/// back; the session reset is sent now and its answer read with the next
+/// query, which saves a round trip.
+fn reusable(db: Client) -> Bool uses Net {
+    if not db.link.idle() or db.link.expired() {
+        return false
+    }
+    if db.status() != "I" {
+        const _ = db.exec(sql"rollback") catch _ => return false
+    }
+    if db.reset and not db.pooler and db.status() == "I" {
+        db.link.send_later(wire.reset_sql()) catch _ => return false
+    }
+    db.status() == "I"
+}
+
+/// Applies the migrations the database doesn't have yet, in order of
+/// version, each recorded in the table `kavach_migrations`, and gives how
+/// many it applied. Programs starting at once take turns (an advisory
+/// lock). A changed or unknown applied migration stops it, with every
+/// reason listed, before anything runs.
+///
+/// ```kavach
+/// const applied = try pg.migrate(db, [
+///     Migration(version: 1, name: "orders", sql: script"create table orders (id bigserial primary key, item text not null)"),
+///     Migration(version: 2, name: "orders by item", sql: script"create index concurrently orders_item on orders (item)", transaction: false),
+/// ])
+/// ```
+pub(out) fn migrate(db: Client, list: [Migration]) -> Int ! PgError uses Net {
+    try migrations.run(db, list)
+}
+
+/// What can be seen wrong in `sql` without a database or a schema file.
+/// `dynamic` SQL meets it before it is sent.
+pub(out) fn check_sql(sql: String) -> [LiteralProblem] {
+    syntax.check_sql(sql)
+}
+
+/// What the compiler runs on every `sql"…"` literal: `check_sql`, then
+/// the tables and columns against `db/schema.sql` (`""` when it is missing).
+pub(out) fn check_query(text: String, schema_text: String) -> [LiteralProblem] {
+    [syntax.check_sql(text), schema.check(text, schema_text)].flat_map(p => p)
+}
+
+/// How PostgreSQL writes the n-th parameter of a `` sql`…` ``: `$1`, `$2`, ….
+pub(out) fn pg_param(n: Int) -> String
+    example pg_param(2) == "$2"
+{
+    "$" + `{n}`
+}
+
+/// What can be seen wrong in a script without a database. The compiler
+/// runs it on every `script"…"` literal.
+pub(out) fn check_script(sql: String) -> [LiteralProblem] {
+    syntax.check_script(sql)
+}
+
+/// `sql` as tokens, for colouring it: keywords, names, text, numbers,
+/// parameters, operators, comments.
+pub(out) fn tokens(sql: String) -> [Token] {
+    lex.lex(sql).tokens
+}
+
+/// An error as people read it: the SQL with the problem marked, and a hint.
+/// Give the SQL that failed (none for errors from `connect`; for a batch,
+/// the failed statement's, `steps[index].sql`). Values are never shown.
+pub(out) fn explain(e: PgError, sql: Query? = none) -> String {
+    if let q = sql {
+        return errors.explain(e, q.text)
+    }
+    errors.explain(e, "")
+}
+
+/// A connection, signed in and ready. Settings out of range are refused
+/// before anything is sent.
+pub(out) fn connect(s: Settings) -> Client ! PgError uses Net {
+    const conn = try dial.open(s)
+    const der = if s.tls { conn.peer_certificate() } else { none }
+    const binding = if let d = der { certs.end_point(d) } else { none }
+    const l = link.open(conn, Duration(ms: s.timeout.ms + 5_000), s.max_result, s.lifetime)
+    const client = Client(link: l, cache: statements.cache(s.statements), reset: s.reset, pooler: s.via_pooler, settings: s, ids: Shared([]))
+    try client.send(wire.startup(wire.startup_params(s.user, s.database, s.application, s.timeout.ms, pooler: s.via_pooler)))
+    let state = auth.start(crypto.token(), binding: binding, must_bind: s.require_channel_binding, open: not s.socket.is_empty() and reveal(s.password).is_empty())
+    while true {
+        const m = l.next() catch e => fail errors.from_link(e)
+        const step = auth.step(state, m, s.password) catch e => {
+            client.close()
+            fail errors.from_auth(e)
+        }
+        if not step.send.is_empty() {
+            try client.send(step.send)
+        }
+        if step.done {
+            client.ids.update(_ => [step.state.pid, step.state.key])
+            return client
+        }
+        state = step.state
+    }
+    fail PgError.Closed
+}

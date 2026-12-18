@@ -1,0 +1,105 @@
+// Every operation under every statement-cache size, and pools of each size
+// under few and many tasks: the same answers whatever the settings.
+
+use pg
+use pg.{sql, script}
+use pg.{Settings, PgError, Client, Step}
+use std.json
+
+type N {
+    n: Int
+}
+
+type Item {
+    id: Int
+    note: String?
+}
+
+type Wide {
+    id: Int
+    extra: Int
+}
+
+fn settings(secret password: String, statements: Int) -> Settings {
+    Settings(address: "127.0.0.1:55432", user: "kv", password: password, database: "kv", tls: false, statements: statements)
+}
+
+/// Each operation once, then again, so the second round reuses what the
+/// first prepared (or, with a cache of 0 or 1, prepares it again).
+fn operations(db: Client, label: String) ! PgError uses Net {
+    try db.script(script"drop table if exists combos; create table combos (id int primary key, note text)")
+    for round in 1..=2 {
+        const base = round * 100
+        // Plain queries, five distinct statements, more than a cache of 3 holds.
+        assert (try db.exec(sql"insert into combos (id, note) values ($1, $2)", [json.of(base + 1), json.of("a")])) == 1
+        assert (try db.exec(sql`insert into combos (id, note) values ({base + 2}, {"b"})`)) == 1
+        assert (try db.query<N>(sql"select count(*)::int as n from combos"))[0].n == round * 4 - 2
+        assert (try db.query<Item>(sql"select id, note from combos where id = $1", [json.of(base + 1)]))[0].note == "a"
+        assert (try db.query<Item>(sql"select id, null::text as note from combos where id = $1", [json.of(base + 2)]))[0].note == none
+        // A batch: one round trip, all or none.
+        const answers = try db.batch([
+            Step(sql: sql"insert into combos (id) values ($1)", params: [json.of(base + 3)]),
+            Step(sql: sql"insert into combos (id) values ($1)", params: [json.of(base + 4)]),
+            Step(sql: sql"select count(*)::int as n from combos"),
+        ])
+        assert answers.len() == 3 and (try answers[2].rows_as<N>())[0].n == round * 4
+        const failed = db.batch([
+            Step(sql: sql"insert into combos (id) values ($1)", params: [json.of(base + 5)]),
+            Step(sql: sql"insert into combos (id) values ($1)", params: [json.of(base + 1)]),
+        ]) catch e => match e {
+            PgError.Step(index, _) => {
+                assert index == 1
+                []
+            },
+            _ => panic(`{label}: {e}`),
+        }
+        assert failed.is_empty()
+        // A transaction that commits, then one that fails and rolls back.
+        const _ = try pg.transaction(db, tx => try tx.exec(sql"update combos set note = 'c' where id = $1", [json.of(base + 3)]))
+        const rolled = pg.transaction(db, tx => {
+            const _ = try tx.exec(sql"update combos set note = 'gone'")
+            try tx.exec(sql"select nope from combos")
+        }) catch _ => -1
+        assert rolled == -1
+        assert (try db.query<Item>(sql"select id, note from combos where note = 'gone'")).is_empty()
+        // After a failed query the connection still answers.
+        const _ = db.exec(sql"insert into combos (id) values (1), (1)") catch _ => 0
+        assert (try db.query<N>(sql"select 1 as n"))[0].n == 1
+        // The check finds a missing column whatever the cache holds.
+        assert (try db.check<Wide>(sql"select id from combos")).len() >= 1
+    }
+    try db.script(script"drop table combos")
+}
+
+pub fn run(secret password: String) ! PgError uses Net, Console {
+    for statements in [0, 1, 3, 256] {
+        const db = try pg.connect(settings(password, statements))
+        try operations(db, `statements: {statements}`)
+        db.close()
+    }
+    print("combos: every operation under a statement cache of 0, 1, 3 and 256")
+
+    // Pools of 1, 2 and 5 connections under 1, 4 and 16 tasks, each task
+    // doing three queries; every task's work lands.
+    for size in [1, 2, 5] {
+        for count in [1, 4, 16] {
+            const p = try pg.pool(settings(password, 8), size: size)
+            try p.using(db => try db.script(script"drop table if exists combos_pool; create table combos_pool (task int)"))
+            let tasks: [Task<Int>] = []
+            for i in 1..=count {
+                tasks.push(spawn p.using(db => {
+                    const _ = try db.exec(sql"insert into combos_pool (task) values ($1)", [json.of(i)])
+                    const _ = try db.query<N>(sql"select count(*)::int as n from combos_pool")
+                    try db.exec(sql"select pg_sleep(0.01)")
+                }, within: 30.seconds))
+            }
+            for t in tasks {
+                const _ = t.wait() catch e => panic(`pool {size}, {count} tasks: {e}`)
+            }
+            const total = try p.using(db => try db.query<N>(sql"select count(*)::int as n from combos_pool"))
+            assert total[0].n == count
+            try p.using(db => try db.script(script"drop table combos_pool"))
+        }
+    }
+    print("combos: pools of 1, 2 and 5 under 1, 4 and 16 tasks")
+}

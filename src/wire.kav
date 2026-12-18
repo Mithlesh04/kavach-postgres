@@ -1,0 +1,260 @@
+// PostgreSQL's wire protocol, version 3.0: the messages a client sends,
+// and reading the server's. Pure: bytes in, bytes out. Queries always go
+// through the extended protocol (Parse, Bind, Execute), so values travel
+// apart from the SQL text and can't change it: no SQL injection.
+
+/// Why the server's bytes can't be read.
+pub(out) type WireError = TooLarge(length: Int) | Malformed(reason: String)
+
+/// The largest message accepted from a server: 64 MB.
+pub(out) fn max_message() -> Int
+    example max_message() == 67_108_864
+{
+    67_108_864
+}
+
+/// `n` as 4 bytes, most significant first; `n` from -2^31 to 2^31 - 1.
+pub(out) fn int32(n: Int) -> Bytes
+    require n >= -2_147_483_648 and n <= 2_147_483_647
+    example int32(258) == Bytes([0, 0, 1, 2])
+    example int32(-1) == Bytes([255, 255, 255, 255])
+{
+    Bytes.of<Int32>(Int32(n), big_endian: true)
+}
+
+/// `n` as 2 bytes, most significant first.
+pub(out) fn int16(n: Int) -> Bytes
+    require n >= 0 and n <= 65_535
+    example int16(258) == Bytes([1, 2])
+{
+    Bytes.of<UInt16>(UInt16(n), big_endian: true)
+}
+
+/// The signed 4-byte number at `at`.
+pub(out) fn read_int32(b: Bytes, at: Int) -> Int
+    require at >= 0 and at <= b.len() - 4
+    example read_int32(Bytes([0, 0, 1, 2]), 0) == 258
+    example read_int32(Bytes([255, 255, 255, 255]), 0) == -1
+{
+    Int(b.read<Int32>(at, big_endian: true) ?? 0)
+}
+
+/// The 2-byte number at `at`.
+pub(out) fn read_int16(b: Bytes, at: Int) -> Int
+    require at >= 0 and at <= b.len() - 2
+    example read_int16(Bytes([1, 2]), 0) == 258
+{
+    Int(b.read<UInt16>(at, big_endian: true) ?? 0)
+}
+
+/// Text ended by a zero byte, as the protocol sends names and SQL.
+pub(out) fn cstring(text: String) -> Bytes
+    require not text.contains(`\u{0}`)
+    example cstring("ab") == Bytes([97, 98, 0])
+{
+    text.bytes() + Bytes([0])
+}
+
+/// A message: its type letter, its length (counting itself), its body.
+fn message(kind: String, body: Bytes) -> Bytes
+    require kind.len() == 1
+{
+    kind.bytes() + int32(body.len() + 4) + body
+}
+
+/// The first message, which has no type letter: protocol 3.0, then each
+/// startup parameter: the user, the database, the application's name
+/// (shown in `pg_stat_activity`) and settings such as `client_encoding`.
+pub(out) fn startup(params: {String: String}) -> Bytes {
+    let body = int32(196_608)
+    for (name, value) in params {
+        body = body + cstring(name) + cstring(value)
+    }
+    body = body + Bytes([0])
+    int32(body.len() + 4) + body
+}
+
+/// A simple query: `sql` alone, which may hold several statements. Only
+/// for the package's own fixed text, never for a user's query, whose
+/// values always travel apart (`parse` and `bind`).
+pub(out) fn query(sql: String) -> Bytes {
+    message("Q", cstring(sql))
+}
+
+/// CopyFail: refuses a `COPY … FROM STDIN` the server asked data for.
+pub(out) fn copy_fail(reason: String) -> Bytes {
+    message("f", cstring(reason))
+}
+
+/// The largest message pg sends: 1 GB, PostgreSQL's limit for one value.
+/// Lengths are checked against it before anything is sent, so a huge
+/// value can never wrap a length field and smuggle messages
+/// (pgx CVE-2024-27304, Npgsql CVE-2024-32655).
+pub(out) fn max_send() -> Int
+    example max_send() == 1_073_741_824
+{
+    1_073_741_824
+}
+
+/// How long the Bind message for `params` is, without building it.
+pub(out) fn bind_size(name: String, params: [String?]) -> Int
+    example bind_size("", []) == 13
+{
+    let size = 1 + 4 + 1 + name.bytes().len() + 1 + 2 + 2 + 2
+    for p in params {
+        size += 4 + (if let t = p { t.bytes().len() } else { 0 })
+    }
+    size
+}
+
+/// The SASL mechanism the client chose and its first message.
+pub(out) fn sasl_initial(mechanism: String, data: Bytes) -> Bytes {
+    message("p", cstring(mechanism) + int32(data.len()) + data)
+}
+
+/// A later SASL message.
+pub(out) fn sasl_response(data: Bytes) -> Bytes {
+    message("p", data)
+}
+
+/// Parse: prepares `sql` as the statement `name` (`""` is the unnamed
+/// one); parameter types are left to the server.
+pub(out) fn parse(name: String, sql: String) -> Bytes {
+    message("P", cstring(name) + cstring(sql) + int16(0))
+}
+
+/// Describe a prepared statement: the server answers with its parameters'
+/// types and its result's columns.
+pub(out) fn describe_statement(name: String) -> Bytes {
+    message("D", "S".bytes() + cstring(name))
+}
+
+/// Close a prepared statement, so the server can free it.
+pub(out) fn close_statement(name: String) -> Bytes {
+    message("C", "S".bytes() + cstring(name))
+}
+
+/// Bind: the statement `name`'s parameters as text (`none` is NULL), into
+/// the unnamed portal, all results as text.
+pub(out) fn bind(name: String, params: [String?]) -> Bytes
+    require params.len() <= 65_535
+{
+    let body = cstring("") + cstring(name) + int16(0) + int16(params.len())
+    for p in params {
+        if let text = p {
+            const b = text.bytes()
+            body = body + int32(b.len()) + b
+        } else {
+            body = body + int32(-1)
+        }
+    }
+    message("B", body + int16(0))
+}
+
+/// Describe the unnamed portal, so the server says the result's columns.
+pub(out) fn describe() -> Bytes {
+    message("D", "P".bytes() + cstring(""))
+}
+
+/// Execute the unnamed portal, all rows.
+pub(out) fn execute() -> Bytes {
+    message("E", cstring("") + int32(0))
+}
+
+/// Sync: ends a query; the server answers ReadyForQuery.
+pub(out) fn sync() -> Bytes {
+    message("S", Bytes([]))
+}
+
+/// Terminate: the client is leaving.
+pub(out) fn terminate() -> Bytes {
+    message("X", Bytes([]))
+}
+
+/// A column of a result: its name and its type's id (OID). A column read
+/// straight from a table also has the table's id and its own number there
+/// (both 0 for a computed column).
+pub(out) type Column {
+    pub name: String
+    pub type_oid: Int
+    pub table_oid: Int = 0
+    pub number: Int = 0
+}
+
+/// A message from the server.
+pub(out) type Backend =
+    AuthOk |
+    AuthSasl(mechanisms: [String]) |
+    SaslContinue(data: Bytes) |
+    SaslFinal(data: Bytes) |
+    AuthOther(code: Int) |
+    ParameterStatus(name: String, value: String) |
+    KeyData(pid: Int, key: Int) |
+    Ready(status: String) |
+    RowDescription(columns: [Column]) |
+    ParameterDescription(types: [Int]) |
+    CloseComplete |
+    CopyIn |
+    CopyOut |
+    CopyBoth |
+    CopyData(data: Bytes) |
+    CopyDone |
+    Notification(note: Note) |
+    DataRow(values: [String?]) |
+    CommandComplete(tag: String) |
+    ErrorResponse(fields: {String: String}) |
+    Notice(fields: {String: String}) |
+    ParseComplete |
+    BindComplete |
+    NoData |
+    EmptyQuery |
+    Other(kind: String)
+
+/// A message read, and how many bytes it took.
+pub(out) type Read {
+    pub message: Backend
+    pub used: Int
+}
+
+/// The startup parameters pg sends: the user, the database, the
+/// application's name, and the settings its reading of text depends on:
+/// UTF-8, ISO dates, ISO 8601 intervals (`P1DT2H`). `statement_timeout` makes the
+/// server cancel a statement that runs longer than `timeout_ms`; it is
+/// left out through a connection pooler, which refuses parameters it
+/// doesn't track (PgBouncer).
+pub(out) fn startup_params(user: String, database: String, application: String, timeout_ms: Int, pooler: Bool = false) -> {String: String}
+    example startup_params("u", "d", "a", 30_000)["statement_timeout"] == "30000"
+    example startup_params("u", "d", "a", 30_000, pooler: true).get("statement_timeout") == none
+    example startup_params("u", "d", "a", 0)["IntervalStyle"] == "iso_8601"
+{
+    let params = {"user": user, "database": database, "application_name": application, "client_encoding": "UTF8", "DateStyle": "ISO", "IntervalStyle": "iso_8601"}
+    if not pooler {
+        params["statement_timeout"] = `{timeout_ms}`
+    }
+    params
+}
+
+/// What a pool's reset runs: everything `DISCARD ALL` does but forget the
+/// prepared queries, which the connection keeps using. Fixed text: never
+/// built from anything a user gives.
+pub(out) fn reset_sql() -> String {
+    "CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ALL; UNLISTEN *; SELECT pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES"
+}
+
+/// A notification from `NOTIFY`: the channel, its text, and the server
+/// process that sent it.
+pub(out) type Note {
+    pub channel: String
+    pub payload: String
+    pub pid: Int
+}
+
+/// `name` as a quoted SQL identifier, safe to put in SQL text: `"` is
+/// doubled. A name with a NUL is refused by `require`: check it first.
+pub(out) fn quote_name(name: String) -> String
+    require not name.contains(`\u{0}`)
+    example quote_name("orders") == `"orders"`
+    example quote_name(`a"b`) == `"a""b"`
+{
+    `"{name.replace(`"`, `""`)}"`
+}

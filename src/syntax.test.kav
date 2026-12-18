@@ -1,0 +1,222 @@
+// The checks a sql"…" literal gets while the program compiles: queries
+// PostgreSQL takes pass, each mistake is found where it is. Each table row
+// is one case, so a failure shows its SQL.
+
+test "queries PostgreSQL takes have no problems" {
+    const cases = [
+        "select 1",
+        "SELECT * FROM t",
+        "  select 1  ",
+        "select 1;",
+        "select 1 -- a comment at the end",
+        `-- a comment first\nselect 1`,
+        "/* a /* nested */ comment */ select 1",
+        "select 2*/*c*/3",
+        "(select 1)",
+        "(select 1) union all (select 2) order by 1",
+        "with a as (select 1 as x) select x from a",
+        "with recursive r(n) as (select 1 union all select n + 1 from r where n < 3) select n from r",
+        "insert into t (a, b) values ($1, $2) returning id",
+        "insert into t select * from s on conflict (id) do update set a = excluded.a",
+        "update t set a = $1 where id = $2",
+        "delete from t where id = any($1)",
+        "merge into t using s on t.id = s.id when matched then do nothing",
+        "values (1, 'a'), (2, 'b')",
+        "table t",
+        "explain analyze select 1",
+        "do $$ begin perform 1; end $$",
+        "copy t from stdin",
+        "listen ch",
+        "notify ch, 'x'",
+        "set search_path = a, b",
+        "show timezone",
+        "begin",
+        "start transaction isolation level serializable",
+        "commit",
+        "rollback to savepoint s",
+        "select 'it''s', E'a\'b', B'101', X'ff', N'x'",
+        "select $$ a ; b ' $$, $tag$ $$ inside $tag$",
+        `select "weird "" name", "Select" from "My Table"`,
+        "select U&'d\0061t\+000061'",
+        "select a::int[], b[1:2], c[1] from t",
+        "select '{1,2}'::int[]",
+        "select x ->> 'k', x #> '{a}', x @> '{}' from t",
+        "select data ? 'key', data ?| array['a'], data ?& array['b'], data @? '$.a' from t",
+        "select '$1', '?', '{', '}'",
+        "select 1.5e10, .5, 1_000, 2E-3",
+        "select $1, $2, $1",
+        "select $1::text where $2 > 0",
+        "select 名前 from テーブル where näme = $1",
+        "select a$b from t",
+        "create function f() returns int begin atomic select 1; select 2; end",
+        "create function f() returns int begin atomic select case when true then 1 end; select 2 as end; end;",
+        "create rule r as on insert to t do also (insert into a values (1); insert into b values (2))",
+        "select 1;;",
+        "insert into t default values",
+        "select from t",
+        `select * from t where "where" = 1`,
+    ]
+    for sql in cases {
+        assert (sql, check_sql(sql)) == (sql, [])
+    }
+}
+
+test "each mistake is found where it is, with a message that says what" {
+    // The SQL, where the first problem starts (characters from 0), and words its message holds.
+    const cases: [(String, Int, String)] = [
+        ("", 0, "empty"),
+        ("   ", 0, "empty"),
+        (`-- only a comment\n`, 0, "empty"),
+        ("/* only */", 0, "empty"),
+        ("select 'open", 7, "never closed"),
+        ("select E'open\'", 7, "never closed"),
+        (`select "open`, 7, "quoted name is never closed"),
+        ("select /* open", 7, "comment is never closed"),
+        ("select /* a /* b */", 7, "comment is never closed"),
+        ("select $$ open", 7, "$$-quoted text is never closed"),
+        ("select $x$ open $y$", 7, "$x$-quoted text is never closed"),
+        ("select (1", 7, "never closed"),
+        ("select 1)", 8, "closes nothing"),
+        ("select a[1)", 10, "closes the ["),
+        ("select (a]", 9, "closes the ("),
+        ("selct 1", 0, "doesn't start a statement"),
+        ("SELCT 1", 0, "doesn't start a statement"),
+        ("1 + 1", 0, "doesn't start a statement"),
+        ("from t select a", 0, "doesn't start a statement"),
+        ("select 1; select 2", 10, "a second statement"),
+        ("select 1; selct 2", 10, "doesn't start a statement"),
+        ("select $2", 7, "$1 is not"),
+        ("select $1, $3", 11, "$2 is not"),
+        ("select $0", 7, "they go from $1"),
+        ("select $65536", 7, "they go from $1"),
+        ("select * from t where id = ?", 27, "? isn't a parameter"),
+        ("select * from t where id=?", 25, "? isn't a parameter"),
+        ("select * from t where id<>?", 26, "? isn't a parameter"),
+        ("insert into t values (?, ?)", 22, "? isn't a parameter"),
+        ("select * from t where a in (?)", 28, "? isn't a parameter"),
+        ("select * from t limit ?", 22, "? isn't a parameter"),
+        ("select * from t where a between ? and ?", 32, "? isn't a parameter"),
+        (`select \{name} from t`, 7, "isn't SQL"),
+        ("select 1 }", 9, "isn't SQL"),
+        (`select 1\u{0}`, 8, "NUL"),
+        ("select from where", 12, "nothing follows `where`"),
+        ("select * from", 9, "nothing follows `from`"),
+        ("select * from t join", 16, "nothing follows `join`"),
+        ("select * from t where a = 1 and", 28, "nothing follows `and`"),
+        ("select * from t order by", 22, "nothing follows `by`"),
+        ("update t set", 9, "nothing follows `set`"),
+        ("insert into", 7, "nothing follows `into`"),
+        ("insert into t values", 14, "nothing follows `values`"),
+        ("select * from (select 1 where) x", 24, "nothing follows `where`"),
+        ("select * from t WHERE", 16, "nothing follows `where`"),
+    ]
+    for (sql, at, words) in cases {
+        const found = check_sql(sql)
+        assert (sql, not found.is_empty()) == (sql, true)
+        assert (sql, found[0].at) == (sql, at)
+        assert (sql, found[0].message.contains(words)) == (sql, true)
+    }
+}
+
+test "a typo of a command gets the command as a hint" {
+    const cases: [(String, String)] = [
+        ("selct 1", "select"), ("slect 1", "select"), ("insrt into t values (1)", "insert"),
+        ("updte t set a = 1", "update"), ("delte from t", "delete"), ("wth a as (select 1) select 1", "with"),
+        ("crate table t (a int)", "create"), ("expain select 1", "explain"),
+    ]
+    for (sql, word) in cases {
+        const found = check_sql(sql)
+        assert (sql, found.len() >= 1) == (sql, true)
+        assert (sql, found[0].hint) == (sql, `did you mean \`{word}\`?`)
+    }
+}
+
+test "every mistake in one query is found, not only the first" {
+    assert check_sql("selct (1, $2").len() == 3
+    assert check_sql("select 'a' }{ $3").len() == 4
+}
+
+test "how many parameters a query needs" {
+    const cases: [(String, Int)] = [
+        ("select 1", 0), ("select $1", 1), ("select $1, $1", 1), ("select $3, $1, $2", 3),
+        (`select '$1', $$ $2 $$, "$3", $1`, 1), ("select 1 -- $9", 0), ("select /* $9 */ $2", 2),
+        ("select $10", 10),
+    ]
+    for (sql, want) in cases {
+        assert (sql, params(sql)) == (sql, want)
+    }
+}
+
+test "scripts: many statements, no parameters" {
+    const fine = [
+        "create table t (a int); create index on t (a);",
+        "create table t (a int)",
+        `create table t (a int);\n-- a comment\ninsert into t values (1);`,
+        "create function f() returns int as $$ select 1; select 2 $$ language sql; select f()",
+        "begin; create table t (a int); commit",
+        "do $$ begin raise notice 'a;b'; end $$;",
+        "create table t (a int);;",
+    ]
+    for sql in fine {
+        assert (sql, check_script(sql)) == (sql, [])
+    }
+    const wrong: [(String, String)] = [
+        ("", "empty"),
+        ("create table t (a int); crate index on t (a)", "doesn't start a statement"),
+        ("select $1", "takes no parameters"),
+        ("create table t (a int", "never closed"),
+        ("create table 'open", "never closed"),
+        (`create table t (a int)\u{0}`, "NUL"),
+        ("create function f() returns int begin atomic select 1; end; crate table x (a int)", "doesn't start a statement"),
+        ("create function f() returns int begin atomic select case when true then 1 end; select 2; end; crate table x (a int)", "doesn't start a statement"),
+    ]
+    for (sql, words) in wrong {
+        const found = check_script(sql)
+        assert (sql, found.len() >= 1 and found[0].message.contains(words)) == (sql, true)
+    }
+}
+
+test "a second statement after a function's own statements is found" {
+    const found = check_sql("create function f() returns int begin atomic select 1; end; select 2")
+    assert found.map(p => p.message) == ["a second statement: a query holds one statement"]
+}
+
+test "the tokens of each kind, where they start" {
+    const cases: [(String, [TokenKind])] = [
+        ("select", [TokenKind.Keyword]),
+        ("orders", [TokenKind.Name]),
+        (`"Orders"`, [TokenKind.QuotedName]),
+        ("'a''b'", [TokenKind.Text]),
+        ("E'\''", [TokenKind.Text]),
+        ("$$x$$", [TokenKind.Text]),
+        ("$t$x$t$", [TokenKind.Text]),
+        ("12.5e-3", [TokenKind.Number]),
+        ("$12", [TokenKind.Param]),
+        ("->>", [TokenKind.Operator]),
+        ("::", [TokenKind.Operator]),
+        ("(", [TokenKind.Punct]),
+        ("-- c", [TokenKind.Comment]),
+        ("/* c */", [TokenKind.Comment]),
+        ("a.b", [TokenKind.Name, TokenKind.Punct, TokenKind.Name]),
+        ("1..2", [TokenKind.Number, TokenKind.Punct, TokenKind.Number]),
+        ("x::int", [TokenKind.Name, TokenKind.Operator, TokenKind.Keyword]),
+        ("a-->b", [TokenKind.Name, TokenKind.Comment]),
+        ("a+/*c*/b", [TokenKind.Name, TokenKind.Operator, TokenKind.Comment, TokenKind.Name]),
+    ]
+    for (sql, kinds) in cases {
+        assert (sql, lex.lex(sql).tokens.map(t => t.kind)) == (sql, kinds)
+    }
+}
+
+test "token positions count characters, not bytes" {
+    const tokens = lex.significant(lex.lex("select 'ä', 名前, $1").tokens)
+    assert tokens.map(t => t.at) == [0, 7, 10, 12, 14, 16]
+}
+
+test "the lexer never fails: what it can't read is a problem and one last token" {
+    for sql in ["'", `"`, "$$", "/*", "E'\", "x'"] {
+        const lexed = lex.lex(sql)
+        assert (sql, lexed.problems.len()) == (sql, 1)
+        assert (sql, lexed.tokens.map(t => t.text).join("")) == (sql, sql)
+    }
+}

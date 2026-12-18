@@ -1,0 +1,113 @@
+// Preparing statements on the server: one at a time, or a batch's new
+// ones together in one round trip; and asking a statement's parameter
+// types and columns without keeping it.
+
+use pg.{Client, PgError}
+use wire
+use wire.{Backend, Column}
+use syntax
+use server
+use statements.{Prepared}
+
+extend Client {
+    /// The prepared query for `sql`: from this connection's cache, or
+    /// checked, prepared and described by the server, then kept. A full
+    /// cache forgets the query prepared first.
+    fn prepare(self, sql: String) -> Prepared ! PgError uses Net {
+        if let p = self.cache.get(sql) {
+            return p
+        }
+        const problems = syntax.check_sql(sql).filter(p => not p.warning)
+        if not problems.is_empty() {
+            fail PgError.Invalid(problems: problems)
+        }
+        const tick = self.cache.next()
+        const name = `kv{tick}`
+        let params: [Int] = []
+        let columns: [Column] = []
+        for m in try self.exchange(self.cache.evict() + wire.parse(name, sql) + wire.describe_statement(name) + wire.sync()) {
+            match m {
+                Backend.ParameterDescription(types) => {
+                    params = types
+                },
+                Backend.RowDescription(cols) => {
+                    columns = cols
+                },
+                Backend.ErrorResponse(fields) => fail PgError.Server(error: server.from_fields(fields)),
+                _ => {},
+            }
+        }
+        const p = Prepared(name: name, params: params, columns: columns, made: tick)
+        self.cache.put(sql, p)
+        p
+    }
+
+    /// The types of `sql`'s parameters and its result's columns, asked of
+    /// the server and not kept: for `describe`, and for an unprepared query
+    /// given a value whose text depends on its parameter's type
+    /// (`values.needs_type`).
+    fn described(self, sql: String) -> Prepared ! PgError uses Net {
+        const problems = syntax.check_sql(sql).filter(p => not p.warning)
+        if not problems.is_empty() {
+            fail PgError.Invalid(problems: problems)
+        }
+        let types: [Int] = []
+        let columns: [Column] = []
+        for m in try self.exchange(wire.parse("", sql) + wire.describe_statement("") + wire.sync()) {
+            match m {
+                Backend.ParameterDescription(found) => {
+                    types = found
+                },
+                Backend.RowDescription(cols) => {
+                    columns = cols
+                },
+                Backend.ErrorResponse(fields) => fail PgError.Server(error: server.from_fields(fields)),
+                _ => {},
+            }
+        }
+        Prepared(name: "", params: types, columns: columns, made: 0)
+    }
+
+    /// Prepares `sqls`, none of them in the cache yet, in one round trip:
+    /// each is checked, then all are parsed and described before one Sync.
+    /// The cache makes room without forgetting the queries in `keeping`.
+    /// A failure is `PgError.Step` with the index in `sqls` of the query
+    /// that failed; the ones before it stay prepared.
+    fn prepare_new(self, sqls: [String], keeping: Set<String>) ! PgError uses Net {
+        for (i, sql) in sqls.enumerate() {
+            const problems = syntax.check_sql(sql).filter(p => not p.warning)
+            if not problems.is_empty() {
+                fail PgError.Step(index: i, error: PgError.Invalid(problems: problems))
+            }
+        }
+        let data = self.cache.make_room(sqls.len(), keeping)
+        let names: [String] = []
+        let ticks: [Int] = []
+        for sql in sqls {
+            const tick = self.cache.next()
+            const name = `kv{tick}`
+            ticks.push(tick)
+            names.push(name)
+            data = data + wire.parse(name, sql) + wire.describe_statement(name)
+        }
+        let done = 0
+        let params: [Int] = []
+        for m in try self.exchange(data + wire.sync()) {
+            match m {
+                Backend.ParameterDescription(types) => {
+                    params = types
+                },
+                Backend.RowDescription(cols) => {
+                    self.cache.put(sqls[done], Prepared(name: names[done], params: params, columns: cols, made: ticks[done]))
+                    done += 1
+                },
+                Backend.NoData => {
+                    self.cache.put(sqls[done], Prepared(name: names[done], params: params, columns: [], made: ticks[done]))
+                    done += 1
+                },
+                Backend.ErrorResponse(fields) => fail PgError.Step(index: done, error: PgError.Server(error: server.from_fields(fields))),
+                _ => {},
+            }
+        }
+    }
+}

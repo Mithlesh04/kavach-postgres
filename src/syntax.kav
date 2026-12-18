@@ -1,0 +1,294 @@
+// Checking SQL before it reaches the server, and showing where a problem
+// is. Pure. The compiler runs `check_sql` on every `sql"…"` literal and
+// `check_script` on every `script"…"` (Kavach spec 10.15); the client runs
+// them again on SQL made with `pg.dynamic`.
+
+use lex
+use lex.{Token, TokenKind}
+use sql.fit
+
+/// Every problem `sql` has that can be seen without a database: text,
+/// quoted names or comments never closed, brackets that don't match, a
+/// statement that starts with no command PostgreSQL knows, a second
+/// statement, `$1` numbering with a gap, `?` written for a parameter, and
+/// a clause word with nothing after it.
+pub(out) fn check_sql(sql: String) -> [LiteralProblem]
+    example check_sql("select id from orders where owner = $1") == []
+    example check_sql("selct id from orders")[0].hint == "did you mean `select`?"
+    example check_sql("(select 1) union (select 2)") == []
+    example check_sql(`select \{name} from t`)[0].message == `\`\{\` isn't SQL: a sql"…" literal is raw, so \`\{…}\` puts no value in`
+    example check_sql("select '{1,2}'::int[]") == []
+    example check_sql("select 'open").len() == 1
+    example check_sql("select (1").len() == 1
+    example check_sql("select 1; select 2").len() == 1
+    example check_sql("select $2").len() == 1
+    example check_sql("select * from t where id = ?").len() == 1
+    example check_sql("select data ? 'key' from t") == []
+    example check_sql(`  -- nothing\n`).len() == 1
+    example check_sql("select * from t where id=?").len() == 1
+    example check_sql(`select 1\u{0}`).len() == 1
+    example check_sql("create function f() returns int begin atomic select 1; select 2; end") == []
+    example check_sql("create rule r as on insert to t do also (insert into a values (1); insert into b values (2))") == []
+{
+    if let at = sql.index_of(`\u{0}`) {
+        return [LiteralProblem(at: at, length: 1, message: "the query holds a NUL character, which PostgreSQL can't take", hint: "remove it; values go in parameters ($1), never in the SQL")]
+    }
+    if sql.len() > 10_000_000 {
+        return [LiteralProblem(at: 0, length: 1, message: "the query is longer than 10 million characters", hint: "send large values as parameters ($1)")]
+    }
+    const lexed = lex.lex(sql)
+    const tokens = lex.significant(lexed.tokens)
+    if tokens.is_empty() {
+        return [LiteralProblem(at: 0, length: sql.len().max(1), message: "the query is empty")]
+    }
+    [lexed.problems, brackets(tokens), braces(tokens), starts(tokens), statements(tokens), numbering(tokens), question_marks(tokens), dangling(tokens)].flat_map(p => p)
+}
+
+/// `check_sql` for a script: several statements, each starting with a
+/// command, and no parameters, since a script is sent without values.
+pub(out) fn check_script(sql: String) -> [LiteralProblem]
+    example check_script("create table t (a int); create index on t (a);") == []
+    example check_script("create table t (a int); crate index on t (a)").len() == 1
+    example check_script("select $1").len() == 1
+    example check_script("create function f() returns int as $$ select 1 $$ language sql") == []
+{
+    if let at = sql.index_of(`\u{0}`) {
+        return [LiteralProblem(at: at, length: 1, message: "the script holds a NUL character, which PostgreSQL can't take")]
+    }
+    if sql.len() > 100_000_000 {
+        return [LiteralProblem(at: 0, length: 1, message: "the script is longer than 100 million characters")]
+    }
+    const lexed = lex.lex(sql)
+    const tokens = lex.significant(lexed.tokens)
+    if tokens.is_empty() {
+        return [LiteralProblem(at: 0, length: sql.len().max(1), message: "the script is empty")]
+    }
+    const params = tokens.filter(t => t.kind == TokenKind.Param).map(t => LiteralProblem(at: t.at, length: t.text.len(), message: "a script takes no parameters", hint: "run a statement with values through query or exec"))
+    [lexed.problems, brackets(tokens), braces(tokens), starts(tokens), params, dangling(tokens)].flat_map(p => p)
+}
+
+/// A clause word with nothing after it, as in `select * from t where`:
+/// the statement, a bracket or the text ends where the clause should be.
+fn dangling(tokens: [Token]) -> [LiteralProblem]
+    example dangling(lex.significant(lex.lex("select from where").tokens)).len() == 1
+    example dangling(lex.significant(lex.lex("insert into t default values").tokens)) == []
+{
+    const words = ["where", "from", "join", "set", "by", "having", "on", "and", "or", "into", "values"]
+    let out: [LiteralProblem] = []
+    for (i, t) in tokens.enumerate() {
+        const w = t.text.lower()
+        if (t.kind != TokenKind.Keyword and t.kind != TokenKind.Name) or not words.contains(w) {
+            continue
+        }
+        const ends = i + 1 == tokens.len() or tokens[i + 1].text == ";" or tokens[i + 1].text == ")"
+        if ends and not (w == "values" and i > 0 and tokens[i - 1].text.lower() == "default") {
+            out.push(LiteralProblem(at: t.at, length: t.text.len(), message: `nothing follows \`{w}\``, hint: `finish the \`{w}\` clause, or remove it`))
+        }
+    }
+    out
+}
+
+/// `{` and `}` outside text: never SQL, and likely `{name}` written to put
+/// a value in, as other Kavach text does.
+fn braces(tokens: [Token]) -> [LiteralProblem] {
+    tokens.filter(t => t.kind == TokenKind.Punct and (t.text == "{" or t.text == "}")).map(t => LiteralProblem(at: t.at, length: 1, message: `\`{t.text}\` isn't SQL: a sql"…" literal is raw, so \`\{…}\` puts no value in`, hint: "write $1 where the value goes and pass the value with the query"))
+}
+
+/// The words a statement can start with: PostgreSQL's commands.
+pub(out) fn commands() -> [String] {
+    [
+        "abort", "alter", "analyse", "analyze", "begin", "call", "checkpoint", "close", "cluster", "comment",
+        "commit", "copy", "create", "deallocate", "declare", "delete", "discard", "do", "drop", "end", "execute",
+        "explain", "fetch", "grant", "import", "insert", "listen", "load", "lock", "merge", "move", "notify",
+        "prepare", "reassign", "refresh", "reindex", "release", "reset", "revoke", "rollback", "savepoint",
+        "security", "select", "set", "show", "start", "table", "truncate", "unlisten", "update", "vacuum",
+        "values", "with",
+    ]
+}
+
+/// For each token, whether it is in a function's `BEGIN ATOMIC … END`,
+/// whose `;`s end the function's statements. `CASE … END` nests in it.
+fn in_atomic(tokens: [Token]) -> [Bool]
+    example in_atomic(lex.significant(lex.lex("begin atomic select 1; end;").tokens)) == [false, true, true, true, true, true, false]
+    example in_atomic(lex.significant(lex.lex("begin; end").tokens)) == [false, false, false]
+{
+    let out: [Bool] = []
+    let depth = 0
+    for (i, t) in tokens.enumerate() {
+        const before = if i > 0 { tokens[i - 1].text.lower() } else { "" }
+        const word = t.text.lower()
+        // A column may be named after any word: `t.end`, `1 as end`.
+        const named = before == "." or before == "as"
+        if depth == 0 and word == "atomic" and before == "begin" {
+            depth = 1
+        } else if depth > 0 and word == "case" and not named {
+            depth += 1
+        } else if depth > 0 and word == "end" and not named {
+            depth -= 1
+            out.push(true)
+            continue
+        }
+        out.push(depth > 0)
+    }
+    out
+}
+
+/// Each statement starts with a command (or a `(` around a query); a word
+/// close to one is likely a typo of it. Inside brackets and a function's
+/// `BEGIN ATOMIC … END`, statements are the function's, not checked here.
+fn starts(tokens: [Token]) -> [LiteralProblem] {
+    const known = commands()
+    const inside = in_atomic(tokens)
+    let out: [LiteralProblem] = []
+    let depth = 0
+    let first = true
+    for (i, t) in tokens.enumerate() {
+        const word = t.text.lower()
+        if first and i > 0 and t.text == ";" {
+            continue
+        }
+        if first {
+            first = false
+            const word_like = t.kind == TokenKind.Keyword or t.kind == TokenKind.Name
+            if not (t.kind == TokenKind.Punct and t.text == "(") and not (word_like and known.contains(word)) {
+                const near = if word_like { fit.closest(word, known) } else { none }
+                const hint = if let n = near { `did you mean \`{n}\`?` } else { "a statement starts with a command: select, insert, update, delete, with, create, …" }
+                out.push(LiteralProblem(at: t.at, length: t.text.len().max(1), message: `\`{t.text}\` doesn't start a statement PostgreSQL knows`, hint: hint))
+            }
+        }
+        if t.kind == TokenKind.Punct and (t.text == "(" or t.text == "[") {
+            depth += 1
+        } else if t.kind == TokenKind.Punct and (t.text == ")" or t.text == "]") {
+            depth -= 1
+        } else if t.kind == TokenKind.Punct and t.text == ";" and depth == 0 and not inside[i] {
+            first = true
+        }
+    }
+    out
+}
+
+/// `(` and `[` each closed, in order.
+fn brackets(tokens: [Token]) -> [LiteralProblem] {
+    let open: [Token] = []
+    let out: [LiteralProblem] = []
+    for t in tokens {
+        if t.kind != TokenKind.Punct {
+            continue
+        }
+        if t.text == "(" or t.text == "[" {
+            open.push(t)
+        } else if t.text == ")" or t.text == "]" {
+            const want = if t.text == ")" { "(" } else { "[" }
+            if open.is_empty() {
+                out.push(LiteralProblem(at: t.at, length: 1, message: `this {t.text} closes nothing`, hint: `remove it, or add the {want} it closes`))
+            } else {
+                const o = open[open.len() - 1]
+                if o.text != want {
+                    out.push(LiteralProblem(at: t.at, length: 1, message: `this {t.text} closes the {o.text} at character {o.at + 1}`, hint: `close the {o.text} first`))
+                }
+                open = open[:#1]
+            }
+        }
+    }
+    for o in open {
+        out.push(LiteralProblem(at: o.at, length: 1, message: `this {o.text} is never closed`, hint: `add its {if o.text == "(" { ")" } else { "]" }}`))
+    }
+    out
+}
+
+/// One statement per query: anything after a `;` but more `;`s. A `;`
+/// inside brackets, or inside a function's `BEGIN ATOMIC … END`, belongs
+/// to the statement.
+fn statements(tokens: [Token]) -> [LiteralProblem] {
+    const inside = in_atomic(tokens)
+    let ended = false
+    let depth = 0
+    for (i, t) in tokens.enumerate() {
+        if t.kind == TokenKind.Punct and (t.text == "(" or t.text == "[") {
+            depth += 1
+        } else if t.kind == TokenKind.Punct and (t.text == ")" or t.text == "]") {
+            depth -= 1
+        }
+        if inside[i] or depth > 0 {
+            continue
+        }
+        if t.kind == TokenKind.Punct and t.text == ";" {
+            ended = true
+        } else if ended {
+            return [LiteralProblem(at: t.at, length: t.text.len(), message: "a second statement: a query holds one statement", hint: `run it as its own query, send both with db.batch, or write a script"…" for statements without values`)]
+        }
+    }
+    []
+}
+
+/// The number of a parameter token: `$3` is 3.
+fn param_number(t: Token) -> Int {
+    Int(t.text[1:]) catch _ => 0
+}
+
+/// The highest parameter `sql` uses: `$1` and `$3` give 3. A query must be
+/// given that many values.
+pub(out) fn params(sql: String) -> Int
+    example params("select $1, $3") == 3
+    example params("select '$1'") == 0
+    example params("select 1") == 0
+{
+    let most = 0
+    for t in lex.lex(sql).tokens {
+        if t.kind == TokenKind.Param {
+            most = most.max(param_number(t))
+        }
+    }
+    most
+}
+
+/// Parameters are `$1`, `$2`, …, each number used, none skipped.
+fn numbering(tokens: [Token]) -> [LiteralProblem] {
+    let seen: Set<Int> = Set.of()
+    let out: [LiteralProblem] = []
+    let last: Token? = none
+    for t in tokens {
+        if t.kind != TokenKind.Param {
+            continue
+        }
+        const n = param_number(t)
+        if n < 1 or n > 65_535 {
+            out.push(LiteralProblem(at: t.at, length: t.text.len(), message: `{t.text} isn't a parameter: they go from $1 to $65535`))
+            continue
+        }
+        seen.add(n)
+        if n >= param_number(last ?? t) {
+            last = t
+        }
+    }
+    if let high = last {
+        const most = param_number(high)
+        for n in 1..most {
+            if not seen.contains(n) {
+                out.push(LiteralProblem(at: high.at, length: high.text.len(), message: `{high.text} is used but ` + "$" + `{n} is not`, hint: "number parameters $1, $2, … with none skipped"))
+            }
+        }
+    }
+    out
+}
+
+/// `?` where a value goes: PostgreSQL numbers its parameters. A `?` after
+/// a value is the JSON "has key" operator, and is left alone.
+fn question_marks(tokens: [Token]) -> [LiteralProblem] {
+    let out: [LiteralProblem] = []
+    const before_value = ["=", "<", ">", "<=", ">=", "<>", "!=", "(", ",", "values", "in", "like", "ilike", "limit", "offset", "and", "or", "then", "else", "when", "set", "between"]
+    for (i, t) in tokens.enumerate() {
+        if t.kind == TokenKind.Operator and t.text.len() > 1 and t.text.ends_with("?") and "=<>!".contains(t.text[:1]) {
+            out.push(LiteralProblem(at: t.at + t.text.len() - 1, length: 1, message: "? isn't a parameter in PostgreSQL", hint: "write $1, $2, …; for the jsonb operator ?, put a space before it"))
+            continue
+        }
+        if t.kind != TokenKind.Operator or t.text != "?" {
+            continue
+        }
+        const prev = if i > 0 { tokens[i - 1].text.lower() } else { "" }
+        if i == 0 or before_value.contains(prev) {
+            out.push(LiteralProblem(at: t.at, length: 1, message: "? isn't a parameter in PostgreSQL", hint: "write $1, $2, … and give the values in that order"))
+        }
+    }
+    out
+}

@@ -1,0 +1,5 @@
+// Found by `kavach test` (spec 11.4). Generated: commit it, never edit it.
+skip_words([], -1, [])
+qualified_name([], -1)
+defined_columns([], -1)
+added_columns([], -1)

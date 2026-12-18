@@ -1,0 +1,73 @@
+// Keepalive at every setting, the values it refuses, and, when
+// PG_TEST_SOCKET names the server's Unix socket (scripts/test-live.sh sets
+// it on Linux), queries through the socket: with a password, and with
+// none, as a server that signs in by who runs the program (`trust` or
+// `peer` in pg_hba.conf) takes.
+
+use pg
+use pg.{sql}
+use pg.{Settings, PgError}
+use story
+
+type N {
+    n: Int
+}
+
+fn settings(secret password: String) -> Settings {
+    Settings(address: "127.0.0.1:55432", user: "kv", password: password, database: "kv", tls: false)
+}
+
+pub fn run(secret password: String) ! PgError uses Net, Console {
+    for keepalive in [0.ms, 3.seconds, 10.seconds, 60.seconds, 60.minutes, 540.minutes] {
+        const db = try pg.connect(settings(password) with { keepalive: keepalive })
+        assert (try db.query<N>(sql"select 1 as n"))[0].n == 1
+        db.close()
+    }
+    for keepalive in [1.ms, 2_999.ms, 32_400_001.ms] {
+        const db = pg.connect(settings(password) with { keepalive: keepalive }) catch e => {
+            assert pg.explain(e).contains("keepalive")
+            continue
+        }
+        db.close()
+        panic(`keepalive {keepalive.ms} ms was taken`)
+    }
+    print("sockets: keepalive at every setting")
+}
+
+pub fn maybe(secret password: String) uses Net, Console, Env {
+    const path = reveal(env("PG_TEST_SOCKET") catch _ => {
+        print("sockets: Unix socket skipped (PG_TEST_SOCKET is set by scripts/test-live.sh on Linux)")
+        return
+    })
+    through(password, path) catch e => panic(pg.explain(e))
+}
+
+fn through(secret password: String, path: String) ! PgError uses Net, Console {
+    // The server asks `kv` for its password there, and lets others in
+    // without one, as `peer` would (scripts/test-live.sh sets it so).
+    const admin = try pg.connect(settings(password))
+    const _ = try admin.exec(sql"drop role if exists kv_open")
+    const _ = try admin.exec(sql"create role kv_open login")
+    admin.close()
+    for (user, given) in [("kv", reveal(password)), ("kv_open", "")] {
+        // `tls` is left on: a socket never uses it.
+        const db = try pg.connect(Settings(address: "", user: user, password: given, database: "kv", socket: path))
+        assert (try db.query<N>(sql"select 1 as n"))[0].n == 1
+        assert (try db.query<N>(sql"select (inet_client_addr() is null)::int as n"))[0].n == 1
+        db.close()
+    }
+    // A password given and never asked for: the server hasn't shown that it
+    // knows it, so pg refuses, on a socket too.
+    story.connect_refused(Settings(address: "", user: "kv_open", password: password, database: "kv", socket: path), "without a password")
+    const p = try pg.pool(Settings(address: "", user: "kv", password: password, database: "kv", socket: path), size: 2)
+    const pooled = try p.take()
+    assert (try pooled.query<N>(sql"select 2 as n"))[0].n == 2
+    p.give(pooled)
+    print("sockets: queries through the Unix socket, with and without a password")
+    const missing = pg.connect(Settings(address: "", user: "kv", password: password, database: "kv", socket: path + ".none")) catch _ => {
+        print("sockets: a socket nobody listens at is refused")
+        return
+    }
+    missing.close()
+    panic("a socket nobody listens at was taken")
+}

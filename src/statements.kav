@@ -1,0 +1,124 @@
+// The queries a connection has prepared on the server, by their SQL text:
+// at most `keep`, and the one prepared first is forgotten first, so a hit
+// writes nothing.
+
+use wire
+use wire.{Column}
+
+/// A query prepared on the server: its name there, its parameters' types,
+/// its result's columns, and when it was prepared.
+pub(out) type Prepared {
+    pub name: String
+    pub params: [Int]
+    pub columns: [Column]
+    pub made: Int
+}
+
+/// One connection's prepared queries.
+pub(out) type Cache {
+    map: Shared<{String: Prepared}>
+    clock: Shared<Int>
+    keep: Int
+
+    /// Whether the cache keeps nothing (`Settings.statements` is 0).
+    pub fn off(self) -> Bool {
+        self.keep == 0
+    }
+
+    /// Whether `n` queries fit in the cache at once.
+    pub fn fits(self, n: Int) -> Bool {
+        n <= self.keep
+    }
+
+    /// Whether a query is prepared for `sql`.
+    pub fn has(self, sql: String) -> Bool {
+        self.map.get().contains_key(sql)
+    }
+
+    /// The prepared query for `sql`, if there is one.
+    pub fn get(self, sql: String) -> Prepared? {
+        self.map.get().get(sql)
+    }
+
+    /// A number for a new query: its name is `kv` and the number.
+    pub fn next(self) -> Int {
+        self.clock.update(n => n + 1)
+    }
+
+    /// The number given last: a query prepared later has a higher one.
+    pub fn now(self) -> Int {
+        self.clock.get()
+    }
+
+    /// Keeps `p` as the prepared query for `sql`.
+    pub fn put(self, sql: String, p: Prepared) {
+        self.map.update(m => {
+            let n = m
+            n[sql] = p
+            n
+        })
+    }
+
+    /// Forgets the prepared query for `sql`, and gives it back.
+    pub fn forget(self, sql: String) -> Prepared? {
+        const p = self.get(sql)
+        self.map.update(m => {
+            let n = m
+            n.remove(sql)
+            n
+        })
+        p
+    }
+
+    /// Forgets every prepared query: the server dropped them all
+    /// (`DISCARD ALL`, `DEALLOCATE ALL`).
+    pub fn clear(self) {
+        self.map.update(_ => {:})
+    }
+
+    /// When the cache is full: forgets the query prepared first, and gives
+    /// the message that closes it on the server.
+    pub fn evict(self) -> Bytes {
+        const all = self.map.get()
+        if all.len() < self.keep {
+            return Bytes([])
+        }
+        let oldest = ""
+        let made = -1
+        for (sql, p) in all {
+            if made < 0 or p.made < made {
+                oldest = sql
+                made = p.made
+            }
+        }
+        const p = self.forget(oldest) ?? return Bytes([])
+        wire.close_statement(p.name)
+    }
+}
+
+extend Cache {
+    /// Room for `n` new queries: forgets the ones prepared first, but none
+    /// of `keeping`, and gives the messages that close them on the server.
+    pub fn make_room(self, n: Int, keeping: Set<String>) -> Bytes {
+        let out = Bytes([])
+        while self.map.get().len() + n > self.keep {
+            let oldest = ""
+            let made = -1
+            const all = self.map.get()
+            for (sql, p) in all {
+                if not keeping.contains(sql) and (made < 0 or p.made < made) {
+                    oldest = sql
+                    made = p.made
+                }
+            }
+            const p = self.forget(oldest) ?? return out
+            out = out + wire.close_statement(p.name)
+        }
+        out
+    }
+}
+
+/// An empty cache that keeps at most `keep` queries; none when `keep` is 0.
+pub(out) fn cache(keep: Int) -> Cache {
+    Cache(map: Shared({:}), clock: Shared(0), keep: keep.max(0))
+}

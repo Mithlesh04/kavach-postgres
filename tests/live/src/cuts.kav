@@ -1,0 +1,89 @@
+// Network cuts through Toxiproxy (README.md says how to start it): a
+// connection cut in the middle of a query fails with an error, not a hang;
+// a pool replaces a connection cut while idle; a network that stalls is
+// stopped by pg's own timeout.
+
+use pg
+use pg.{sql, script}
+use pg.{Settings, PgError, Client}
+use std.http
+use std.time
+
+type One {
+    n: Int
+}
+
+fn post(url: String, body: String) uses Net {
+    const r = http.post(url, body.bytes()) catch _ => return
+    assert r.status < 500
+}
+
+/// Turns the proxy `name` off (cutting every connection through it) or on.
+fn switch(api: String, name: String, on: Bool) uses Net {
+    post(`{api}/proxies/{name}`, `\{"enabled": {on}}`)
+}
+
+fn via(secret password: String, port: Int, timeout: Duration) -> Settings {
+    Settings(address: `127.0.0.1:{port}`, user: "kv", password: password, database: "kv", tls: false, timeout: timeout)
+}
+
+fn sleeper(db: Client) -> Int ! PgError uses Net {
+    try db.exec(sql"select pg_sleep(3)")
+}
+
+pub fn run(secret password: String, api: String) ! PgError uses Net, Console, Clock {
+    post(`{api}/proxies`, `\{"name": "pg", "listen": "0.0.0.0:6666", "upstream": "kavach-pg-test:5432"}`)
+    post(`{api}/proxies`, `\{"name": "stall", "listen": "0.0.0.0:6667", "upstream": "kavach-pg-test:5432"}`)
+    switch(api, "pg", true)
+
+    // A cut in the middle of a query: an error, and the client is broken.
+    const db = try pg.connect(via(password, 56_666, 5.seconds))
+    const t = spawn sleeper(db)
+    time.sleep(500.ms)
+    switch(api, "pg", false)
+    const r = t.wait() catch e => {
+        print(`cut mid-query: {e}`)
+        -1
+    }
+    assert r == -1 and db.status() == "X"
+    switch(api, "pg", true)
+
+    // A cut while idle: the next query fails, and the pool replaces it.
+    const p = try pg.pool(via(password, 56_666, 5.seconds), size: 1)
+    const a = try p.take()
+    assert (try a.query<One>(sql"select 1 as n", [])).len() == 1
+    p.give(a)
+    switch(api, "pg", false)
+    time.sleep(200.ms)
+    switch(api, "pg", true)
+    const b = try p.take()
+    const failed = b.query<One>(sql"select 1 as n", []) catch _ => []
+    p.give(b)
+    assert failed.is_empty()
+    const c = try p.take()
+    assert (try c.query<One>(sql"select 1 as n", [])).len() == 1
+    p.give(c)
+
+    // A stalled network: pg's own timeout ends the wait.
+    const s = try pg.connect(via(password, 56_667, 1.seconds))
+    post(`{api}/proxies/stall/toxics`, `\{"name": "hold", "type": "timeout", "stream": "downstream", "attributes": \{"timeout": 0}}`)
+    const started = time.monotonic_ms()
+    const stalled = s.query<One>(sql"select 1 as n", []) catch e => {
+        print(`stalled: {pg.explain(e)}`)
+        []
+    }
+    const waited = time.monotonic_ms() - started
+    assert stalled.is_empty() and waited < 15_000
+    print(`cuts: all good (a stalled query gave up after {waited} ms)`)
+}
+
+/// The checks when `PG_TEST_TOXIPROXY` names Toxiproxy's API (such as
+/// `http://127.0.0.1:8474`); skipped otherwise.
+pub fn maybe(secret password: String) uses Net, Console, Clock, Env {
+    const api = reveal(env("PG_TEST_TOXIPROXY") catch _ => "")
+    if api.is_empty() {
+        print("cuts: skipped (set PG_TEST_TOXIPROXY, see README.md)")
+        return
+    }
+    run(password, api) catch e => panic(pg.explain(e))
+}

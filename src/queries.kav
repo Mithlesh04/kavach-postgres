@@ -1,0 +1,372 @@
+// Running statements: one (`query`, `exec`) or several in one round trip
+// (`batch`), and checking them without running them. One path does both:
+// a single statement is a batch of one.
+
+use std.json
+use std.net
+use pg.{Answer, Client, PgError, Query, Script, Step}
+use wire
+use wire.{Backend, Column}
+use read
+use values
+use syntax
+use server
+use server.{ServerError}
+use shape
+use statements.{Prepared}
+use errors
+use checking
+
+/// The most bytes a batch of several statements may send: a server's
+/// receive buffer holds it all, so sending never waits on the server
+/// sending back, which could wait on us (a deadlock).
+fn max_batch() -> Int {
+    65_536
+}
+
+/// A batch's run: done, or refused because the prepared form of the
+/// statement at `index` is out of date (`sure`), or may be.
+type Ran = Done(answers: [Answer]) | Stale(error: PgError, index: Int, sure: Bool)
+
+/// What a batch sends, and the columns each statement's rows will have
+/// when they are known before it runs; or the statement whose values don't
+/// fit the types it was prepared with, which may have changed since.
+type Request = Ready(data: Bytes, shapes: [[Column]]) | Outdated(error: PgError, index: Int)
+
+extend Query {
+    /// The SQL text.
+    fn raw(self) -> String {
+        self.text
+    }
+
+    /// The values of its `{…}`, in order: `$1`, `$2`, ….
+    fn values(self) -> [Json] {
+        self.params
+    }
+
+    /// A query from SQL this package wrote itself.
+    fn of(text: String) -> Query {
+        Query(text: text)
+    }
+}
+
+extend Script {
+    /// The SQL text.
+    fn raw(self) -> String {
+        self.text
+    }
+
+    /// A script from SQL this package wrote itself.
+    fn of(text: String) -> Script {
+        Script(text: text)
+    }
+}
+
+extend Answer {
+    /// An answer with COPY TO data; only this package makes one.
+    fn made(rows: [Json], tag: String, copied: [Bytes]) -> Answer {
+        Answer(rows: rows, tag: tag, copied: copied)
+    }
+
+    /// The COPY TO data the statement sent, message by message.
+    fn data(self) -> [Bytes] {
+        self.copied
+    }
+
+    /// How many rows the statement changed, from its tag.
+    pub fn changed(self) -> Int {
+        values.changed(self.tag)
+    }
+
+    /// The rows as `T`s, from the columns of the same names.
+    pub fn rows_as<T>(self) -> [T] ! PgError {
+        try errors.decode_rows<T>(self.rows)
+    }
+}
+
+extend Client {
+    /// Runs `sql` with `params` (`$1`, `$2`, …), after the values of its
+    /// own `{…}`, and gives back its rows as `T`s, from the columns of the
+    /// same names. Columns `T` has no field for are skipped: a migration
+    /// that adds one breaks nothing.
+    pub fn query<T>(self, sql: Query, params: [Json] = []) -> [T] ! PgError uses Net {
+        try errors.decode_rows<T>((try self.run(sql.raw(), sql.values() + params)).rows)
+    }
+
+    /// Runs `sql` with `params`, after the values of its own `{…}`, and
+    /// gives back how many rows it changed.
+    pub fn exec(self, sql: Query, params: [Json] = []) -> Int ! PgError uses Net {
+        (try self.run(sql.raw(), sql.values() + params)).changed()
+    }
+
+    /// Runs `steps` in one round trip, in order, and gives each one's
+    /// answer. They form one transaction: when one fails, none is kept
+    /// (inside a transaction, it fails as a statement would), and the
+    /// error is `PgError.Step` with the failed statement's index. Their
+    /// SQL and values may add up to 64 KB; load more rows with `copy_in`.
+    ///
+    /// ```kavach
+    /// const answers = try db.batch([
+    ///     Step(sql: sql"update stock set qty = qty - 1 where item = $1", params: [json.of(item)]),
+    ///     Step(sql: sql"select qty from stock where item = $1", params: [json.of(item)]),
+    /// ])
+    /// const left = try answers[1].rows_as<Stock>()
+    /// ```
+    pub fn batch(self, steps: [Step]) -> [Answer] ! PgError uses Net {
+        if steps.is_empty() {
+            return []
+        }
+        // A step's own `{…}` values come first, as `$1`, `$2`, ….
+        try self.run_steps(steps.map(s => Step(sql: s.sql, params: s.sql.values() + s.params)), false)
+    }
+
+    /// Every problem `sql` has, without running it: what `pg.check_sql`
+    /// finds, what the server finds when it prepares it, and how its
+    /// result fits rows of type `T`. Warnings are likely mistakes.
+    pub fn check<T>(self, sql: Query) -> [LiteralProblem] ! PgError uses Net {
+        try self.check_against(sql, json.schema<T>())
+    }
+
+    /// `check`, with the row type given as its JSON schema.
+    pub fn check_against(self, sql: Query, schema: Json) -> [LiteralProblem] ! PgError uses Net {
+        try checking.against(self, sql.raw(), schema)
+    }
+
+    /// The columns `sql`'s result will have, without running it: the
+    /// server is asked each time, so a migration's changes are seen.
+    pub fn describe(self, sql: Query) -> [Column] ! PgError uses Net {
+        (try self.described(sql.raw())).columns
+    }
+
+    /// Runs `sql`, which may hold several statements and takes no
+    /// parameters: a migration, a schema. Never put a user's text in it:
+    /// values belong in `query` and `exec`, which keep them apart.
+    pub fn script(self, sql: Script) ! PgError uses Net {
+        const text = sql.raw()
+        if text.contains(`\u{0}`) or text.len() > 100_000_000 {
+            fail PgError.Invalid(problems: [LiteralProblem(at: 0, length: 1, message: "a script with a NUL character, or longer than 100 million characters")])
+        }
+        for m in self.link.exchange(wire.query(text), extended: false) catch e => fail errors.from_link(e) {
+            match m {
+                Backend.ErrorResponse(fields) => fail PgError.Server(error: server.from_fields(fields)),
+                _ => {},
+            }
+        }
+    }
+
+    /// Runs one statement, as a batch of one, its errors not wrapped.
+    fn run(self, sql: String, params: [Json]) -> Answer ! PgError uses Net {
+        (try self.run_steps([Step(sql: Query.of(sql), params: params)], false))[0]
+    }
+
+    /// Runs `steps`, all of them or none. A prepared query that is out of
+    /// date (a migration changed its table) is prepared again, once each.
+    /// The error is given instead when the query's types turn out to be the
+    /// same, so a wrong value runs nothing twice, and inside a transaction
+    /// that already failed. `copying`: a COPY TO STDOUT is expected.
+    fn run_steps(self, steps: [Step], copying: Bool) -> [Answer] ! PgError uses Net {
+        for tries in 0..=steps.len() {
+            match try self.run_once(steps, copying) {
+                Ran.Done(answers) => return answers,
+                Ran.Stale(error: e, index: index, sure: sure) => {
+                    const sql = steps[index].sql.raw()
+                    const old = self.cache.forget(sql)
+                    if let p = old {
+                        const _ = try self.exchange(wire.close_statement(p.name) + wire.sync())
+                    }
+                    if self.status() == "E" or tries == steps.len() {
+                        fail at_index(steps, index, e)
+                    }
+                    if not sure {
+                        const now = self.prepare(sql) catch inner => fail at_index(steps, index, inner)
+                        if let p = old {
+                            if p.params == now.params {
+                                fail at_index(steps, index, e)
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        []
+    }
+
+    /// Whether `steps` can use prepared queries: the cache is on and keeps
+    /// them all at once, and each is still prepared once all are. The new
+    /// ones are prepared together, in one round trip.
+    fn prepared(self, steps: [Step]) -> [Prepared]? ! PgError uses Net {
+        if steps.len() == 1 and not self.cache.off() {
+            return [try self.prepare(steps[0].sql.raw())]
+        }
+        let seen: Set<String> = Set.capacity(steps.len())
+        let fresh: [String] = []
+        let firsts: [Int] = []
+        let size = 0
+        for (i, s) in steps.enumerate() {
+            const sql = s.sql.raw()
+            if not seen.contains(sql) {
+                seen.add(sql)
+                if not self.cache.has(sql) {
+                    fresh.push(sql)
+                    firsts.push(i)
+                    size += sql.len()
+                }
+            }
+        }
+        if self.cache.off() or not self.cache.fits(seen.len()) or size > max_batch() {
+            return none
+        }
+        if not fresh.is_empty() {
+            self.prepare_new(fresh, seen) catch e => match e {
+                PgError.Step(j, inner) => fail at_index(steps, firsts[j], inner),
+                _ => fail e,
+            }
+        }
+        let out: [Prepared] = []
+        for s in steps {
+            out.push(self.cache.get(s.sql.raw()) ?? return none)
+        }
+        out
+    }
+
+    fn run_once(self, steps: [Step], copying: Bool) -> Ran ! PgError uses Net {
+        const since = self.cache.now()
+        match try self.request(steps, since) {
+            Request.Ready(data: data, shapes: shapes) => try self.answers(steps, data, shapes, since, copying),
+            Request.Outdated(error: e, index: index) => Ran.Stale(error: e, index: index, sure: false),
+        }
+    }
+
+    /// Whether `sql` was prepared before the run that began at `since`, so
+    /// that its types may have changed.
+    fn kept(self, sql: String, since: Int) -> Bool {
+        if let p = self.cache.get(sql) {
+            return p.made <= since
+        }
+        false
+    }
+
+    /// The messages that run `steps`, each checked first: its syntax, or
+    /// its values against the prepared query's parameters. `since`: when
+    /// the run began.
+    fn request(self, steps: [Step], since: Int) -> Request ! PgError uses Net {
+        const ready = try self.prepared(steps)
+        let shapes: [[Column]] = []
+        let parts: [Bytes] = []
+        for i in 0..steps.len() {
+            const s = steps[i]
+            const types = if let list = ready { list[i].params } else if s.params.any(v => values.needs_type(v)) { (self.described(s.sql.raw()) catch e => fail at_index(steps, i, e)).params } else { [] }
+            let texts: [String?] = []
+            for j in 0..s.params.len() {
+                texts.push(values.param(s.params[j], if j < types.len() { types[j] } else { 0 }))
+            }
+            let wrong: [LiteralProblem] = []
+            if let list = ready {
+                const p = list[i]
+                shapes.push(p.columns)
+                wrong = shape.check_params(s.sql.raw(), p.params, s.params)
+                if not wrong.is_empty() and p.made <= since {
+                    return Request.Outdated(error: PgError.Invalid(problems: wrong), index: i)
+                }
+                parts.push(wire.bind(p.name, texts) + wire.execute())
+            } else {
+                shapes.push([])
+                wrong = syntax.check_sql(s.sql.raw()).filter(p => not p.warning)
+                parts.push(wire.parse("", s.sql.raw()) + wire.bind("", texts) + wire.describe() + wire.execute())
+            }
+            if wire.bind_size("kv", texts) > wire.max_send() {
+                wrong.push(LiteralProblem(at: 0, length: 1, message: "the values add up to more than 1 GB, the most PostgreSQL takes in one message"))
+            }
+            if not wrong.is_empty() {
+                fail at_index(steps, i, PgError.Invalid(problems: wrong))
+            }
+        }
+        const size = if steps.len() > 1 { parts.sum(b => b.len()) } else { 0 }
+        if size > max_batch() {
+            fail PgError.Invalid(problems: [LiteralProblem(at: 0, length: 1, message: `a batch of {size} bytes; one may send {max_batch()}`, hint: "split it into smaller batches, or load rows with db.copy_in")])
+        }
+        const data = if parts.len() == 1 { parts[0] + wire.sync() } else { read.join([parts, [wire.sync()]].flat_map(x => x)) }
+        Request.Ready(data: data, shapes: shapes)
+    }
+
+    /// Sends `data`, a request for `steps`, and reads each one's answer.
+    fn answers(self, steps: [Step], data: Bytes, shapes: [[Column]], since: Int, copying: Bool) -> Ran ! PgError uses Net {
+        let answers: [Answer] = []
+        let rows: [Json] = []
+        let copied: [Bytes] = []
+        let columns = shapes[0]
+        let failed: ServerError? = none
+        let failed_at = 0
+        let seen_error = false
+        let dropped = false
+        let committed = false
+        let copy_out = false
+        for m in try self.exchange(data) {
+            match m {
+                Backend.RowDescription(cols) => {
+                    columns = cols
+                },
+                Backend.DataRow(vals) => {
+                    if vals.len() != columns.len() {
+                        fail PgError.Protocol(reason: `a row with {vals.len()} values for {columns.len()} columns`)
+                    }
+                    rows.push(values.row(columns, vals))
+                },
+                Backend.CopyOut => {
+                    copy_out = true
+                },
+                Backend.CopyData(data) => {
+                    copied.push(data)
+                },
+                Backend.CommandComplete(t) => {
+                    dropped = dropped or t.starts_with("DEALLOCATE") or t == "DISCARD ALL"
+                    committed = committed or t == "COMMIT"
+                    answers.push(Answer.made(rows, t, copied))
+                    rows = []
+                    copied = []
+                    columns = if answers.len() < shapes.len() { shapes[answers.len()] } else { [] }
+                },
+                Backend.EmptyQuery => {
+                    answers.push(Answer.made([], "", []))
+                    columns = if answers.len() < shapes.len() { shapes[answers.len()] } else { [] }
+                },
+                Backend.ErrorResponse(fields) => {
+                    if not seen_error {
+                        seen_error = true
+                        failed = server.from_fields(fields)
+                        failed_at = answers.len()
+                    }
+                },
+                _ => {},
+            }
+        }
+        if let e = failed {
+            const index = failed_at.min(steps.len() - 1)
+            // What a `commit` among the steps kept must not run twice.
+            const sure = server.stale(e)
+            if not committed and (sure or (server.retyped(e) and self.kept(steps[index].sql.raw(), since))) {
+                return Ran.Stale(error: PgError.Server(error: e), index: index, sure: sure)
+            }
+            fail at_index(steps, failed_at, PgError.Server(error: e))
+        }
+        if copy_out and not copying {
+            fail PgError.Invalid(problems: [LiteralProblem(at: 0, length: 4, message: "COPY TO STDOUT runs through db.copy_out")])
+        }
+        if answers.len() != steps.len() {
+            fail PgError.Protocol(reason: `{answers.len()} answers for {steps.len()} statements`)
+        }
+        if dropped {
+            self.cache.clear()
+        }
+        Ran.Done(answers: answers)
+    }
+}
+
+/// `e`, from statement `index` of `steps`: as it is for a single
+/// statement, wrapped in `PgError.Step` for a batch.
+fn at_index(steps: [Step], index: Int, e: PgError) -> PgError {
+    if steps.len() == 1 {
+        return e
+    }
+    PgError.Step(index: index, error: e)
+}

@@ -1,0 +1,310 @@
+// SQL as PostgreSQL reads it, cut into tokens: for colouring a query, and
+// for the checks in check.kav. Pure. Positions count characters from 0,
+// so they line up with the text as people see it (PostgreSQL counts
+// characters from 1).
+
+/// What a token is.
+pub(out) type TokenKind =
+    Keyword |
+    Name |
+    QuotedName |
+    Text |
+    Number |
+    Param |
+    Operator |
+    Punct |
+    Comment |
+    Space
+
+/// A piece of the SQL: what it is, where it starts, its text.
+pub(out) type Token {
+    pub kind: TokenKind
+    pub at: Int
+    pub text: String
+}
+
+/// The tokens, and what couldn't be read (a string that never ends).
+pub(out) type Lexed {
+    pub tokens: [Token]
+    pub problems: [LiteralProblem]
+}
+
+/// The words PostgreSQL gives a meaning to, as tools colour them.
+pub(out) fn keywords() -> [String] {
+    [
+        "select", "from", "where", "and", "or", "not", "in", "is", "null", "true", "false", "insert", "into",
+        "values", "update", "set", "delete", "returning", "create", "table", "drop", "alter", "add", "column",
+        "index", "unique", "primary", "key", "foreign", "references", "on", "join", "left", "right", "inner",
+        "outer", "full", "cross", "natural", "using", "group", "by", "order", "asc", "desc", "nulls", "first",
+        "last", "having", "limit", "offset", "distinct", "as", "case", "when", "then", "else", "end", "union",
+        "all", "intersect", "except", "exists", "between", "like", "ilike", "similar", "with", "recursive",
+        "begin", "commit", "rollback", "savepoint", "release", "transaction", "default", "constraint", "check",
+        "cascade", "restrict", "if", "view", "sequence", "schema", "grant", "revoke", "to", "cast", "collate",
+        "over", "partition", "window", "filter", "lateral", "fetch", "next", "rows", "row", "only", "for",
+        "share", "nowait", "skip", "locked", "conflict", "do", "nothing", "any", "some", "array", "interval",
+        "timestamp", "timestamptz", "date", "time", "zone", "at", "boolean", "integer", "int", "bigint",
+        "smallint", "text", "varchar", "char", "numeric", "decimal", "real", "double", "precision", "serial",
+        "bigserial", "uuid", "json", "jsonb", "bytea", "truncate", "copy", "explain", "analyze", "vacuum",
+        "listen", "notify", "unlisten", "materialized", "temporary", "temp", "type", "enum", "function",
+        "returns", "language", "trigger", "extension", "owner", "of", "no", "action",
+    ]
+}
+
+fn is_space(c: Char) -> Bool {
+    c == ' ' or c == '\t' or c == '\n' or Int(c) == 13 or Int(c) == 12
+}
+
+fn is_digit(c: Char) -> Bool {
+    c >= '0' and c <= '9'
+}
+
+/// A character that can start a name: a letter, `_`, or any non-ASCII one.
+fn starts_name(c: Char) -> Bool {
+    (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_' or Int(c) >= 128
+}
+
+fn in_name(c: Char) -> Bool {
+    starts_name(c) or is_digit(c) or c == '$'
+}
+
+fn is_operator(c: Char) -> Bool {
+    "+-*/<>=~!@#%^&|`?".contains(`{c}`)
+}
+
+/// Where a quoted piece ends: just past the closing `quote`. A doubled
+/// quote is one quote inside; with `backslash`, `\` escapes the next
+/// character (`E'…'` strings). `none` when it never ends.
+fn quoted_end(cs: [Char], from: Int, quote: Char, backslash: Bool) -> Int?
+    require from >= 0 and from < cs.len()
+{
+    let i = from + 1
+    while i < cs.len() {
+        const c = cs[i]
+        if backslash and c == '\\' {
+            i += 2
+            continue
+        }
+        if c == quote {
+            if i + 1 < cs.len() and cs[i + 1] == quote {
+                i += 2
+                continue
+            }
+            return i + 1
+        }
+        i += 1
+    }
+    none
+}
+
+/// Where a block comment ends; comments nest: `/* a /* b */ c */`.
+fn comment_end(cs: [Char], from: Int) -> Int?
+    require from >= 0 and from < cs.len()
+{
+    let depth = 0
+    let i = from
+    while i + 1 < cs.len() {
+        if cs[i] == '/' and cs[i + 1] == '*' {
+            depth += 1
+            i += 2
+        } else if cs[i] == '*' and cs[i + 1] == '/' {
+            depth -= 1
+            i += 2
+            if depth == 0 {
+                return i
+            }
+        } else {
+            i += 1
+        }
+    }
+    none
+}
+
+/// The tag of a dollar quote starting at `from` (`$$` or `$tag$`), or
+/// `none` when the `$` doesn't start one.
+fn dollar_tag(sql: String, cs: [Char], from: Int) -> String?
+    require from >= 0 and from < cs.len()
+{
+    let i = from + 1
+    if i < cs.len() and starts_name(cs[i]) {
+        while i < cs.len() and (starts_name(cs[i]) or is_digit(cs[i])) {
+            i += 1
+        }
+    }
+    if i < cs.len() and cs[i] == '$' {
+        return sql[from:i + 1]
+    }
+    none
+}
+
+/// The end of the number starting at `from`: digits, `_`, one `.`, and
+/// an exponent.
+fn number_end(cs: [Char], from: Int) -> Int
+    require from >= 0 and from < cs.len()
+{
+    let i = from
+    let dot = false
+    while i < cs.len() {
+        const c = cs[i]
+        if is_digit(c) or c == '_' {
+            i += 1
+        } else if c == '.' and not dot and not (i + 1 < cs.len() and cs[i + 1] == '.') {
+            dot = true
+            i += 1
+        } else if (c == 'e' or c == 'E') and i + 1 < cs.len() and (is_digit(cs[i + 1]) or ((cs[i + 1] == '+' or cs[i + 1] == '-') and i + 2 < cs.len() and is_digit(cs[i + 2]))) {
+            i += 2
+            while i < cs.len() and is_digit(cs[i]) {
+                i += 1
+            }
+            break
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// The end of an operator: operator characters, stopping before a
+/// comment (`--`, `/*`) that starts inside them.
+fn operator_end(cs: [Char], from: Int) -> Int
+    require from >= 0 and from < cs.len()
+{
+    let i = from
+    while i < cs.len() and is_operator(cs[i]) {
+        if i > from and i + 1 < cs.len() and ((cs[i] == '-' and cs[i + 1] == '-') or (cs[i] == '/' and cs[i + 1] == '*')) {
+            break
+        }
+        i += 1
+    }
+    i
+}
+
+/// One token read: its kind, where it ends, and a problem if it never
+/// ends.
+type Step {
+    kind: TokenKind
+    end: Int
+    problem: LiteralProblem? = none
+}
+
+/// A quoted token that ends at `end`, or runs to the end of the text with
+/// a problem when `end` is `none`.
+fn closed(cs: [Char], kind: TokenKind, end: Int?, problem: LiteralProblem) -> Step {
+    if let e = end {
+        return Step(kind: kind, end: e)
+    }
+    Step(kind: kind, end: cs.len(), problem: problem)
+}
+
+/// A name or keyword at `i`, or a prefixed text: `E'…'` (with backslash
+/// escapes), `B'…'`, `X'…'`, `N'…'`.
+fn word(sql: String, cs: [Char], i: Int, words: [String]) -> Step
+    require i >= 0 and i < cs.len()
+{
+    let end = i + 1
+    while end < cs.len() and in_name(cs[end]) {
+        end += 1
+    }
+    const w = sql[i:end].lower()
+    if end < cs.len() and cs[end] == '\'' and ["e", "b", "x", "n"].contains(w) {
+        return closed(cs, TokenKind.Text, quoted_end(cs, end, '\'', w == "e"), LiteralProblem(at: i, length: 2, message: "this text is never closed", hint: "end it with '"))
+    }
+    Step(kind: if words.contains(w) { TokenKind.Keyword } else { TokenKind.Name }, end: end)
+}
+
+/// A dollar-quoted text: `$$…$$` or `$tag$…$tag$`.
+fn dollar_quoted(sql: String, cs: [Char], i: Int, tag: String) -> Step
+    require i >= 0 and i < cs.len() and tag.len() <= cs.len()
+{
+    const body_at = i + tag.len()
+    let end: Int? = none
+    if let c = sql[body_at:cs.len()].index_of(tag) {
+        end = body_at + c + tag.len()
+    }
+    closed(cs, TokenKind.Text, end,LiteralProblem(at: i, length: tag.len(), message: `this {tag}-quoted text is never closed`, hint: `end it with {tag}`))
+}
+
+/// The token that starts at `i`.
+fn step(sql: String, cs: [Char], i: Int, words: [String]) -> Step
+    require i >= 0 and i < cs.len()
+{
+    const c = cs[i]
+    const next = if i + 1 < cs.len() { cs[i + 1] } else { ' ' }
+    if is_space(c) {
+        let end = i + 1
+        while end < cs.len() and is_space(cs[end]) {
+            end += 1
+        }
+        return Step(kind: TokenKind.Space, end: end)
+    }
+    if c == '-' and next == '-' {
+        let end = i + 2
+        while end < cs.len() and cs[end] != '\n' {
+            end += 1
+        }
+        return Step(kind: TokenKind.Comment, end: end)
+    }
+    if c == '/' and next == '*' {
+        return closed(cs, TokenKind.Comment, comment_end(cs, i), LiteralProblem(at: i, length: 2, message: "this comment is never closed", hint: "end it with */ (comments nest, so each /* needs its own */)"))
+    }
+    if c == '\'' {
+        return closed(cs, TokenKind.Text, quoted_end(cs, i, '\'', false), LiteralProblem(at: i, length: 1, message: "this text is never closed", hint: "end it with ' (write '' for a quote inside)"))
+    }
+    if c == '"' {
+        return closed(cs, TokenKind.QuotedName, quoted_end(cs, i, '"', false), LiteralProblem(at: i, length: 1, message: "this quoted name is never closed", hint: `end it with " (double quotes name a table or column; text takes single quotes)`))
+    }
+    if c == '$' and is_digit(next) {
+        let end = i + 1
+        while end < cs.len() and is_digit(cs[end]) {
+            end += 1
+        }
+        return Step(kind: TokenKind.Param, end: end)
+    }
+    if c == '$' {
+        if let tag = dollar_tag(sql, cs, i) {
+            return dollar_quoted(sql, cs, i, tag)
+        }
+    }
+    if is_digit(c) or (c == '.' and is_digit(next)) {
+        return Step(kind: TokenKind.Number, end: number_end(cs, i))
+    }
+    if starts_name(c) {
+        return word(sql, cs, i, words)
+    }
+    if c == ':' and next == ':' {
+        return Step(kind: TokenKind.Operator, end: i + 2)
+    }
+    if is_operator(c) {
+        return Step(kind: TokenKind.Operator, end: operator_end(cs, i))
+    }
+    Step(kind: TokenKind.Punct, end: i + 1)
+}
+
+/// `sql` cut into tokens. Never fails: what can't be read becomes a
+/// problem, and the rest of the text one last token.
+pub(out) fn lex(sql: String) -> Lexed
+    example lex("select 1").tokens.len() == 3
+    example lex("select 'a''b'").tokens[2] == Token(kind: TokenKind.Text, at: 7, text: "'a''b'")
+    example lex("x::int").tokens[1] == Token(kind: TokenKind.Operator, at: 1, text: "::")
+    example lex("$1").tokens[0].kind == TokenKind.Param
+    example lex("'open").problems.len() == 1
+{
+    const cs = sql.chars()
+    const words = keywords()
+    let tokens: [Token] = []
+    let problems: [LiteralProblem] = []
+    let i = 0
+    while i < cs.len() {
+        const s = step(sql, cs, i, words)
+        if let p = s.problem {
+            problems.push(p)
+        }
+        tokens.push(Token(kind: s.kind, at: i, text: sql[i:s.end]))
+        i = s.end
+    }
+    Lexed(tokens: tokens, problems: problems)
+}
+
+/// The tokens that mean something: no spaces, no comments.
+pub(out) fn significant(tokens: [Token]) -> [Token] {
+    tokens.filter(t => t.kind != TokenKind.Space and t.kind != TokenKind.Comment)
+}

@@ -1,0 +1,157 @@
+// Signing in with SCRAM-SHA-256, as a state machine over the server's
+// messages, with the channel bound to TLS (SCRAM-SHA-256-PLUS) when the
+// server offers it. Pure: the caller reads each message, gives it to `step`, and
+// sends what `step` gives back. Every stage must come in order, and the
+// server must prove it knows the password before it may say "signed in"
+// (pgx GHSA-95fj-3fxw-g62g and pgjdbc CVE-2025-49146 accepted less).
+
+use wire
+use wire.{Backend}
+use scram
+
+/// Why signing in failed: refused by us, or an error from the server.
+pub(out) type AuthError = Refused(reason: String) | Server(fields: {String: String})
+
+/// Where the exchange is.
+pub(out) type Stage =
+    Start |
+    SentFirst |
+    SentFinal |
+    Proven |
+    Accepted
+
+/// The state of one sign-in.
+pub(out) type SignIn {
+    pub stage: Stage
+    pub nonce: String
+    pub expected: Bytes
+    /// The session's process id and cancel key, once the server sends them.
+    pub pid: Int = 0
+    pub key: Int = 0
+    /// The server certificate's hash, when the channel can be bound.
+    pub binding: Bytes? = none
+    /// Whether signing in must bind the channel.
+    pub must_bind: Bool = false
+    /// Whether the server may sign us in without a password.
+    pub open: Bool = false
+    /// The GS2 header chosen: `p=tls-server-end-point,,`, `y,,` or `n,,`.
+    pub header: String = "n,,"
+}
+
+/// What to do after a message: the new state, what to send, and whether
+/// the server is ready for queries.
+pub(out) type Step {
+    pub state: SignIn
+    pub send: Bytes
+    pub done: Bool
+}
+
+/// The largest SCRAM message accepted from a server: real ones are about
+/// 100 bytes.
+pub(out) fn max_sasl() -> Int
+    example max_sasl() == 4_096
+{
+    4_096
+}
+
+/// A sign-in about to start, with a fresh random `nonce`. `binding` is the
+/// server certificate's hash (certs.kav), when TLS gives one; `must_bind`
+/// refuses to sign in without binding the channel to it. `open` lets the
+/// server sign us in by who runs the program (`peer`): only for a Unix
+/// socket of this machine, and only when there is no password to prove.
+pub(out) fn start(nonce: String, binding: Bytes? = none, must_bind: Bool = false, open: Bool = false) -> SignIn {
+    SignIn(stage: Stage.Start, nonce: nonce, expected: Bytes([]), binding: binding, must_bind: must_bind, open: open and not must_bind)
+}
+
+fn next(s: SignIn, stage: Stage, send: Bytes) -> Step {
+    Step(state: s with { stage: stage }, send: send, done: false)
+}
+
+/// The mechanism and GS2 header for the mechanisms a server offers: bound
+/// when it offers SCRAM-SHA-256-PLUS and the channel can be; `y,,` when it
+/// could be but the server doesn't offer it, so a man in the middle who
+/// struck PLUS from the list is caught by the server.
+fn choose(s: SignIn, mechanisms: [String]) -> (String, String) ! AuthError
+    example choose(start("n"), ["SCRAM-SHA-256"]) == ("SCRAM-SHA-256", "n,,")
+    example choose(start("n", binding: Bytes([1])), ["SCRAM-SHA-256", "SCRAM-SHA-256-PLUS"]) == ("SCRAM-SHA-256-PLUS", "p=tls-server-end-point,,")
+    example choose(start("n", binding: Bytes([1])), ["SCRAM-SHA-256"]) == ("SCRAM-SHA-256", "y,,")
+    example choose(start("n", must_bind: true), ["SCRAM-SHA-256", "SCRAM-SHA-256-PLUS"]) fails refuse("channel binding is required, but this connection has no certificate to bind to (TLS off, or a signature pg can't hash)")
+{
+    const plus = mechanisms.contains("SCRAM-SHA-256-PLUS")
+    if s.binding != none and plus {
+        return ("SCRAM-SHA-256-PLUS", "p=tls-server-end-point,,")
+    }
+    if s.must_bind {
+        fail refuse(if s.binding == none { "channel binding is required, but this connection has no certificate to bind to (TLS off, or a signature pg can't hash)" } else { "channel binding is required, but the server doesn't offer SCRAM-SHA-256-PLUS" })
+    }
+    if not mechanisms.contains("SCRAM-SHA-256") {
+        fail refuse("the server offers no SCRAM-SHA-256")
+    }
+    ("SCRAM-SHA-256", if s.binding == none { "n,," } else { "y,," })
+}
+
+fn refuse(reason: String) -> AuthError {
+    AuthError.Refused(reason: reason)
+}
+
+/// The state after message `m` from the server.
+pub(out) fn step(s: SignIn, m: Backend, secret password: String) -> Step ! AuthError
+    example step(start("abc"), Backend.Ready(status: "I"), "pw") fails AuthError.Refused(reason: "the server says it is ready before signing us in: refused")
+    example step(start("abc"), Backend.AuthOk, "pw") fails AuthError.Refused(reason: "the server signed us in without a password: refused")
+    example step(start("abc", open: true), Backend.AuthOk, "").state.stage == Stage.Accepted
+    example step(start("abc"), Backend.AuthOther(code: 3), "pw") fails AuthError.Refused(reason: "the server asks for a weaker sign-in (3): only SCRAM-SHA-256 is used")
+    example step(start("abc"), Backend.AuthSasl(mechanisms: ["SCRAM-SHA-256"]), "pw").state.stage == Stage.SentFirst
+{
+    match m {
+        Backend.ParameterStatus(_, _) => next(s, s.stage, Bytes([])),
+        Backend.Notice(_) => next(s, s.stage, Bytes([])),
+        Backend.ErrorResponse(fields) => fail AuthError.Server(fields: fields),
+        Backend.AuthSasl(mechanisms) => {
+            if s.stage != Stage.Start {
+                fail refuse("the server started signing in twice")
+            }
+            const (mechanism, header) = try choose(s, mechanisms)
+            Step(state: s with { stage: Stage.SentFirst, header: header }, send: wire.sasl_initial(mechanism, scram.client_first("", s.nonce, header: header).bytes()), done: false)
+        },
+        Backend.SaslContinue(data) => {
+            if s.stage != Stage.SentFirst {
+                fail refuse("a SCRAM message out of order")
+            }
+            if data.len() > max_sasl() {
+                fail refuse("the server's SCRAM message is too long")
+            }
+            const text = data.text() ?? fail refuse("the server's SCRAM message isn't text")
+            const server_first = scram.read_server_first(text, s.nonce) catch e => fail refuse(`{e}`)
+            const bound = if s.header.starts_with("p=") { s.binding ?? Bytes([]) } else { Bytes([]) }
+            const done = scram.client_final(password, scram.client_first_bare("", s.nonce), server_first, binding: s.header.bytes() + bound)
+            Step(state: s with { stage: Stage.SentFinal, expected: done.server_signature }, send: wire.sasl_response(done.text.bytes()), done: false)
+        },
+        Backend.SaslFinal(data) => {
+            if s.stage != Stage.SentFinal or s.expected.is_empty() or data.len() > max_sasl() {
+                fail refuse("a SCRAM message out of order")
+            }
+            scram.check_server_final(data.text() ?? "", s.expected) catch _ => fail refuse("the server didn't prove it knows the password")
+            next(s, Stage.Proven, Bytes([]))
+        },
+        Backend.AuthOk => {
+            if s.stage != Stage.Proven and not (s.open and s.stage == Stage.Start) {
+                fail refuse("the server signed us in without a password: refused")
+            }
+            next(s, Stage.Accepted, Bytes([]))
+        },
+        Backend.AuthOther(code) => fail refuse(`the server asks for a weaker sign-in ({code}): only SCRAM-SHA-256 is used`),
+        Backend.KeyData(pid, key) => {
+            if s.stage != Stage.Accepted {
+                fail refuse("a message out of order while signing in")
+            }
+            Step(state: s with { pid: pid, key: key }, send: Bytes([]), done: false)
+        },
+        Backend.Ready(_) => {
+            if s.stage != Stage.Accepted {
+                fail refuse("the server says it is ready before signing us in: refused")
+            }
+            Step(state: s, send: Bytes([]), done: true)
+        },
+        _ => fail refuse("a message out of order while signing in"),
+    }
+}

@@ -1,0 +1,100 @@
+// SASLprep (RFC 4013), as PostgreSQL applies it to a password before
+// SCRAM: spaces mapped, invisible characters dropped, NFKC. A password it
+// refuses is used as typed, by the server and by libpq alike, so pg does
+// the same and signs in wherever they would.
+
+use std.text
+use stringprep
+
+/// `password` prepared for SCRAM, as PostgreSQL prepares it
+/// (src/common/saslprep.c). Text that is only ASCII is left as it is; so
+/// is a password SASLprep refuses: empty once mapped, holding a prohibited
+/// or unassigned character, or mixing right-to-left and left-to-right.
+pub(out) fn prepare(secret password: String) -> secret String
+    example prepare("user") == "user"
+    example prepare(`tab\there`) == `tab\there`
+    example prepare(`I\u{AD}X`) == "IX"
+    example prepare(`\u{AA}`) == "a"
+    example prepare(`\u{2168}`) == "IX"
+    example prepare(`pass\u{A0}word`) == "pass word"
+    example prepare(`\u{FF50}\u{FF41}\u{FF53}\u{FF53}`) == "pass"
+    example prepare(`\u{AD}`) == `\u{AD}`
+    example prepare(`\u{FF50}\u{7}`) == `\u{FF50}\u{7}`
+    example prepare(`\u{FF50}\u{221}`) == `\u{FF50}\u{221}`
+    example prepare(`\u{627}\u{FF42}\u{628}`) == `\u{627}\u{FF42}\u{628}`
+    example prepare(`\u{627}\u{628}`) == `\u{627}\u{628}`
+    example prepare(`\u{627}1`) == `\u{627}1`
+{
+    // The characters are read here and nowhere else: what this gives back
+    // is secret again, and nothing else leaves the function.
+    const plain = reveal(password)
+    let mapped: [Int] = []
+    let ascii = true
+    for c in plain.chars() {
+        const code = Int(c)
+        ascii = ascii and code < 0x80
+        if within(code, stringprep.spaces()) {
+            mapped.push(0x20)
+        } else if not within(code, stringprep.to_nothing()) {
+            mapped.push(code)
+        }
+    }
+    if ascii or not allowed(mapped) {
+        return password
+    }
+    text.nfkc(mapped.map(code => String(Char(code))).join(""))
+}
+
+/// Whether the mapped `codes` may be prepared: not empty, nothing
+/// prohibited or unassigned, and right-to-left text kept whole (RFC 3454,
+/// section 6). PostgreSQL checks the text before NFKC, so pg does too.
+fn allowed(codes: [Int]) -> Bool {
+    if codes.is_empty() {
+        return false
+    }
+    let rtl = false
+    let ltr = false
+    for code in codes {
+        if within(code, stringprep.prohibited()) or unassigned(code) {
+            return false
+        }
+        rtl = rtl or within(code, stringprep.right_to_left())
+        ltr = ltr or left_to_right(code)
+    }
+    if not rtl {
+        return true
+    }
+    not ltr and within(codes[0], stringprep.right_to_left()) and within(codes[codes.len() - 1], stringprep.right_to_left())
+}
+
+/// Whether Unicode 3.2 left `code` unassigned (table A.1).
+fn unassigned(code: Int) -> Bool {
+    within(code, if code < 0x3000 { stringprep.unassigned_below_3000() } else { stringprep.unassigned_from_3000() })
+}
+
+/// Whether `code` is written left to right (table D.2).
+fn left_to_right(code: Int) -> Bool {
+    within(code, if code < 0x3000 { stringprep.left_to_right_below_3000() } else { stringprep.left_to_right_from_3000() })
+}
+
+/// Whether `code` is in one of the `ranges` (first and last, in order).
+fn within(code: Int, ranges: [Int]) -> Bool
+    require ranges.len() % 2 == 0
+    example within(5, [1, 3, 5, 9]) == true
+    example within(4, [1, 3, 5, 9]) == false
+    example within(0, []) == false
+{
+    let low = 0
+    let high = ranges.len() / 2
+    while low < high {
+        const mid = (low + high) / 2
+        if code < ranges[mid * 2] {
+            high = mid
+        } else if code > ranges[mid * 2 + 1] {
+            low = mid + 1
+        } else {
+            return true
+        }
+    }
+    false
+}

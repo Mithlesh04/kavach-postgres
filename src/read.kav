@@ -1,0 +1,271 @@
+// Reading the server's messages from the bytes that came so far.
+
+use wire
+use wire.{Backend, Column, Note, Read, WireError}
+
+/// The text up to the next zero byte at or after `at`, and where it ends.
+fn cstring_at(b: Bytes, at: Int) -> Piece ! WireError
+    require at >= 0
+{
+    let end = at
+    while end < b.len() and Int(b[end]) != 0 {
+        end += 1
+    }
+    if end >= b.len() {
+        fail WireError.Malformed(reason: "text without its end")
+    }
+    const text = b[at:end].text() ?? fail WireError.Malformed(reason: "text that isn't UTF-8")
+    Piece(text: text, next: end + 1)
+}
+
+type Piece {
+    text: String
+    next: Int
+}
+
+/// Error and notice fields: a code letter, then text, until a zero byte.
+fn fields(body: Bytes) -> {String: String} ! WireError {
+    let out: {String: String} = {:}
+    let at = 0
+    while at < body.len() and Int(body[at]) != 0 {
+        const code = body[at:at + 1].text() ?? "?"
+        const p = try cstring_at(body, at + 1)
+        out[code] = p.text
+        at = p.next
+    }
+    out
+}
+
+/// The next whole message at the start of `buf`, or `none` when more bytes
+/// must come first.
+pub(out) fn next(buf: Bytes) -> Read? ! WireError
+    example next(Bytes([82, 0, 0, 0, 8, 0, 0, 0, 0])) == Read(message: Backend.AuthOk, used: 9)
+    example next(Bytes([82, 0, 0])) == none
+    example next(Bytes([90, 0, 0, 0, 5, 73])) == Read(message: Backend.Ready(status: "I"), used: 6)
+{
+    if buf.len() < 5 {
+        return none
+    }
+    const length = wire.read_int32(buf, 1)
+    if length < 4 {
+        fail WireError.Malformed(reason: "a message shorter than its header")
+    }
+    if length > wire.max_message() {
+        fail WireError.TooLarge(length: length)
+    }
+    if buf.len() < length + 1 {
+        return none
+    }
+    const kind = buf[:1].text() ?? "?"
+    const body = buf[5:length + 1]
+    Read(message: try decode(kind, body), used: length + 1)
+}
+
+/// A message's meaning from its type letter and body.
+fn decode(kind: String, body: Bytes) -> Backend ! WireError {
+    match kind {
+        "R" => try auth(body),
+        "S" => {
+            const name = try cstring_at(body, 0)
+            const value = try cstring_at(body, name.next)
+            Backend.ParameterStatus(name: name.text, value: value.text)
+        },
+        "K" => {
+            if body.len() < 8 {
+                fail WireError.Malformed(reason: "short key data")
+            }
+            Backend.KeyData(pid: wire.read_int32(body, 0), key: wire.read_int32(body, 4))
+        },
+        "Z" => Backend.Ready(status: body[:1].text() ?? "?"),
+        "T" => try row_description(body),
+        "t" => try parameter_description(body),
+        "3" => Backend.CloseComplete,
+        "G" => Backend.CopyIn,
+        "H" => Backend.CopyOut,
+        "W" => Backend.CopyBoth,
+        "d" => Backend.CopyData(data: body),
+        "c" => Backend.CopyDone,
+        "A" => try notification(body),
+        "D" => try data_row(body),
+        "C" => Backend.CommandComplete(tag: (try cstring_at(body, 0)).text),
+        "E" => Backend.ErrorResponse(fields: try fields(body)),
+        "N" => Backend.Notice(fields: try fields(body)),
+        "1" => Backend.ParseComplete,
+        "2" => Backend.BindComplete,
+        "n" => Backend.NoData,
+        "I" => Backend.EmptyQuery,
+        other => Backend.Other(kind: other),
+    }
+}
+
+fn auth(body: Bytes) -> Backend ! WireError {
+    if body.len() < 4 {
+        fail WireError.Malformed(reason: "short authentication message")
+    }
+    const code = wire.read_int32(body, 0)
+    match code {
+        0 => Backend.AuthOk,
+        10 => {
+            let names: [String] = []
+            let at = 4
+            while at < body.len() and Int(body[at]) != 0 {
+                const p = try cstring_at(body, at)
+                names.push(p.text)
+                at = p.next
+            }
+            Backend.AuthSasl(mechanisms: names)
+        },
+        11 => Backend.SaslContinue(data: body[4:]),
+        12 => Backend.SaslFinal(data: body[4:]),
+        _ => Backend.AuthOther(code: code),
+    }
+}
+
+fn row_description(body: Bytes) -> Backend ! WireError {
+    if body.len() < 2 {
+        fail WireError.Malformed(reason: "short row description")
+    }
+    const count = wire.read_int16(body, 0)
+    let at = 2
+    let columns: [Column] = []
+    for _ in 0..count {
+        const name = try cstring_at(body, at)
+        if name.next + 18 > body.len() {
+            fail WireError.Malformed(reason: "short column description")
+        }
+        const table = wire.read_int32(body, name.next)
+        columns.push(Column(name: name.text, type_oid: wire.read_int32(body, name.next + 6), table_oid: table, number: wire.read_int16(body, name.next + 4)))
+        at = name.next + 18
+    }
+    Backend.RowDescription(columns: columns)
+}
+
+fn data_row(body: Bytes) -> Backend ! WireError {
+    try data_row_in(body, 0, body.len())
+}
+
+/// A data row read where it lies, `buf[from..end]`, without copying the
+/// message out first: rows are most of what a server sends.
+fn data_row_in(buf: Bytes, from: Int, end: Int) -> Backend ! WireError
+    require from >= 0 and from <= end and end <= buf.len()
+{
+    if end - from < 2 {
+        fail WireError.Malformed(reason: "short data row")
+    }
+    const count = wire.read_int16(buf, from)
+    let at = from + 2
+    let values: [String?] = []
+    for _ in 0..count {
+        if at + 4 > end {
+            fail WireError.Malformed(reason: "short data row")
+        }
+        const length = wire.read_int32(buf, at)
+        at += 4
+        if length < -1 {
+            fail WireError.Malformed(reason: "a value with a negative length")
+        }
+        if length == -1 {
+            values.push(none)
+            continue
+        }
+        if at + length > end {
+            fail WireError.Malformed(reason: "a value past the row's end")
+        }
+        values.push(buf[at:at + length].text() ?? fail WireError.Malformed(reason: "a value that isn't UTF-8"))
+        at += length
+    }
+    Backend.DataRow(values: values)
+}
+
+fn parameter_description(body: Bytes) -> Backend ! WireError {
+    if body.len() < 2 {
+        fail WireError.Malformed(reason: "short parameter description")
+    }
+    const count = wire.read_int16(body, 0)
+    if body.len() < 2 + count * 4 {
+        fail WireError.Malformed(reason: "short parameter description")
+    }
+    let types: [Int] = []
+    for i in 0..count {
+        types.push(wire.read_int32(body, 2 + i * 4))
+    }
+    Backend.ParameterDescription(types: types)
+}
+
+/// Messages read from a buffer, and what is left of it.
+pub(out) type Frames {
+    pub messages: [Backend]
+    pub readies: Int
+    pub rest: Bytes
+    /// The length a message at the start of `rest` says it has; 0 when
+    /// `rest` is too short to say.
+    pub wanted: Int
+}
+
+/// The whole messages at the start of `buf`, up to and with the
+/// `readies`th ReadyForQuery, and the bytes after them. Reads with an
+/// offset, so a buffer of many messages is walked once, not copied once
+/// per message.
+pub(out) fn frames(buf: Bytes, readies: Int) -> Frames ! WireError
+    require readies >= 1
+    example frames(Bytes([90, 0, 0, 0, 5, 73, 90, 0]), 1).rest == Bytes([90, 0])
+    example frames(Bytes([90, 0, 0, 0, 5, 73]), 1).readies == 1
+    example frames(Bytes([90, 0, 0, 0, 9]), 1).wanted == 10
+{
+    let at = 0
+    let out: [Backend] = []
+    let seen = 0
+    while seen < readies {
+        const head = buf[at:at + 5]
+        if head.len() < 5 {
+            break
+        }
+        const length = wire.read_int32(head, 1)
+        if length < 4 {
+            fail WireError.Malformed(reason: "a message shorter than its header")
+        }
+        if length > wire.max_message() {
+            fail WireError.TooLarge(length: length)
+        }
+        if buf.len() - at < length + 1 {
+            return Frames(messages: out, readies: seen, rest: buf[at:], wanted: length + 1)
+        }
+        const code = Int(head[0])
+        const kind = if code == 68 { "D" } else { head[:1].text() ?? "?" }
+        const m = if code == 68 { try data_row_in(buf, at + 5, at + length + 1) } else { try decode(kind, buf[at + 5:at + length + 1]) }
+        out.push(m)
+        if code == 90 {
+            seen += 1
+        }
+        at += length + 1
+    }
+    Frames(messages: out, readies: seen, rest: buf[at:], wanted: 0)
+}
+
+/// `chunks` joined, in pairs, so joining n chunks copies each byte about
+/// log2(n) times instead of n times.
+pub(out) fn join(chunks: [Bytes]) -> Bytes
+    example join([Bytes([1]), Bytes([2, 3]), Bytes([4])]) == Bytes([1, 2, 3, 4])
+    example join([]) == Bytes([])
+{
+    let level = chunks
+    while level.len() > 1 {
+        let next: [Bytes] = []
+        let i = 0
+        while i < level.len() {
+            next.push(if i + 1 < level.len() { level[i] + level[i + 1] } else { level[i] })
+            i += 2
+        }
+        level = next
+    }
+    if level.is_empty() { Bytes([]) } else { level[0] }
+}
+
+fn notification(body: Bytes) -> Backend ! WireError {
+    if body.len() < 4 {
+        fail WireError.Malformed(reason: "short notification")
+    }
+    const channel = try cstring_at(body, 4)
+    const payload = try cstring_at(body, channel.next)
+    Backend.Notification(note: Note(channel: channel.text, payload: payload.text, pid: wire.read_int32(body, 0)))
+}

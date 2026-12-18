@@ -1,0 +1,165 @@
+// Opening a connection to the server: the settings checked first, TLS by
+// default (asked for first, or direct with the protocol name checked), and
+// a CancelRequest over a connection of its own.
+
+use std.net
+use pg
+use pg.{Settings, PgError}
+use wire
+
+/// Refuses settings out of range, and names holding a NUL: one could add
+/// startup parameters of its own.
+pub(out) fn check(s: Settings) ! PgError {
+    const named = not s.user.is_empty() and not [s.user, s.database, s.application, s.address, s.socket].any(t => t.contains(`\u{0}`))
+    const ranged = s.timeout.ms >= 1_000 and s.timeout.ms <= 86_400_000 and s.connect_timeout.ms >= 1 and s.connect_timeout.ms <= 3_600_000 and s.max_result >= 1 and s.statements >= 0 and (s.keepalive.ms == 0 or (s.keepalive.ms >= 3_000 and s.keepalive.ms <= 32_400_000))
+    if not named or not ranged {
+        fail PgError.Invalid(problems: [LiteralProblem(at: 0, length: 1, message: "Settings out of range", hint: "a user name without NUL characters; timeout from 1 second to 1 day; connect_timeout up to 1 hour; max_result at least 1; statements at least 0; keepalive 0 (off) or from 3 seconds to 9 hours")])
+    }
+}
+
+/// A connection to the server `s` names: its Unix socket when `s.socket`
+/// is set, else TCP with TLS, unless `s.tls` is false. TLS is asked for
+/// first (SSLRequest), as every server and pooler takes; `s.direct_tls`
+/// starts with it, which PostgreSQL 17 takes, and then the server must
+/// agree to speak PostgreSQL (ALPN). TCP connections get keepalive.
+pub(out) fn open(s: Settings) -> Connection ! PgError uses Net {
+    try check(s)
+    if not s.socket.is_empty() {
+        return net.connect_unix(s.socket).timeout(s.connect_timeout) catch e => fail PgError.Network(error: e)
+    }
+    if not s.tls {
+        const conn = net.connect(s.address).timeout(s.connect_timeout) catch e => fail PgError.Network(error: e)
+        return try kept_alive(conn, s)
+    }
+    if s.direct_tls {
+        const conn = net.connect_tls(s.address, protocols: ["postgresql"], roots: s.roots, cert: s.cert, key: s.key).timeout(s.connect_timeout) catch e => fail tls_error(e)
+        const _ = try kept_alive(conn, s)
+        if conn.protocol() != "postgresql" {
+            conn.close()
+            fail PgError.Protocol(reason: "the server didn't agree to speak PostgreSQL over TLS (ALPN)")
+        }
+        return conn
+    }
+    const plain = try kept_alive(net.connect(s.address).timeout(s.connect_timeout) catch e => fail PgError.Network(error: e), s)
+    plain.write(ssl_request()).timeout(s.connect_timeout) catch e => {
+        plain.close()
+        fail PgError.Network(error: e)
+    }
+    const answer = plain.read().timeout(s.connect_timeout) catch e => {
+        plain.close()
+        fail PgError.Network(error: e)
+    }
+    if let reason = refused(answer) {
+        plain.close()
+        fail PgError.Protocol(reason: reason)
+    }
+    const conn = plain.start_tls(host(s.address), protocols: ["postgresql"], roots: s.roots, cert: s.cert, key: s.key).timeout(s.connect_timeout) catch e => fail PgError.Network(error: e)
+    if let p = conn.protocol() {
+        if p != "postgresql" {
+            conn.close()
+            fail PgError.Protocol(reason: `the server agreed to speak {p} over TLS, not PostgreSQL (ALPN)`)
+        }
+    }
+    conn
+}
+
+/// `conn` with TCP keepalive as `s.keepalive` says (closed if the system
+/// refuses it).
+fn kept_alive(conn: Connection, s: Settings) -> Connection ! PgError {
+    if s.keepalive.ms == 0 {
+        return conn
+    }
+    net.set_keepalive(conn, s.keepalive, (s.keepalive.ms / 3).ms, 3) catch e => {
+        conn.close()
+        fail PgError.Network(error: e)
+    }
+    conn
+}
+
+/// The SSLRequest message: asks the server to begin TLS.
+fn ssl_request() -> Bytes
+    example ssl_request().len() == 8
+{
+    wire.int32(8) + wire.int32(80_877_103)
+}
+
+/// Why the server's answer to SSLRequest stops pg, or none for `S`: TLS
+/// begins. Nothing more may come before TLS: bytes that do were put in by
+/// someone else (CVE-2021-23222). An error isn't shown, since nothing
+/// protects it yet (CVE-2024-10977).
+fn refused(answer: Bytes?) -> String?
+    example refused("S".bytes()) == none
+    example refused("SX".bytes()) != none
+    example refused("N".bytes()) != none
+    example refused("E".bytes()) != none
+    example refused(none) != none
+{
+    const got = answer ?? return "the server closed the connection when asked for TLS"
+    if got.len() == 1 and got[0] == UInt8(0x53) {
+        return none
+    }
+    if got.len() > 1 and got[0] == UInt8(0x53) {
+        return "the server sent more than its answer before TLS began, so someone may be adding data on the way (CVE-2021-23222)"
+    }
+    if got.len() >= 1 and got[0] == UInt8(0x4E) {
+        return "the server doesn't offer TLS. For a server on the same machine or a private network, set tls: false"
+    }
+    if got.len() >= 1 and got[0] == UInt8(0x45) {
+        return "the server answered the request for TLS with an error, which isn't shown since nothing protects it yet. The server may be older than PostgreSQL 7.0"
+    }
+    "the server's answer to the request for TLS isn't PostgreSQL's"
+}
+
+/// The host name in `address`, which the server's certificate must name.
+fn host(address: String) -> String
+    example host("db.example.com:5432") == "db.example.com"
+    example host("[::1]:5432") == "::1"
+    example host("localhost") == "localhost"
+{
+    if address.starts_with("[") {
+        if let end = address.index_of("]") {
+            return address[1:end]
+        }
+    }
+    const parts = address.split(":")
+    if parts.len() < 2 {
+        return address
+    }
+    address[:address.len() - parts[parts.len() - 1].len() - 1]
+}
+
+/// The CancelRequest message for the session `pid` with key `key`.
+pub(out) fn cancel_request(pid: Int, key: Int) -> Bytes
+    require pid >= -2_147_483_648 and pid <= 2_147_483_647 and key >= -2_147_483_648 and key <= 2_147_483_647
+    example cancel_request(1, 2).len() == 16
+{
+    wire.int32(16) + wire.int32(80_877_102) + wire.int32(pid) + wire.int32(key)
+}
+
+/// Asks the server to stop what session `pid` is running, over a new
+/// connection opened as `s` says (TLS too, so the key stays private).
+pub(out) fn cancel(s: Settings, pid: Int, key: Int) ! PgError uses Net {
+    if pid < -2_147_483_648 or pid > 2_147_483_647 or key < -2_147_483_648 or key > 2_147_483_647 {
+        fail PgError.Protocol(reason: "the server's cancel key is out of range")
+    }
+    const conn = try open(s)
+    conn.write(cancel_request(pid, key)) catch e => {
+        conn.close()
+        fail PgError.Network(error: e)
+    }
+    conn.close()
+}
+
+/// A failed direct TLS connection as a `PgError`. A server that ends the
+/// handshake at once is most likely older than PostgreSQL 17, which
+/// direct TLS needs.
+fn tls_error(e: NetError) -> PgError {
+    match e {
+        NetError.Failed(_, reason) => if reason.contains("end of file") {
+            PgError.Protocol(reason: "the server ended the TLS handshake at once. It may be older than PostgreSQL 17, which direct TLS needs: leave direct_tls off for it")
+        } else {
+            PgError.Network(error: e)
+        },
+        _ => PgError.Network(error: e),
+    }
+}

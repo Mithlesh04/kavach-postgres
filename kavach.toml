@@ -1,0 +1,10 @@
+[package]
+name = "pg"
+version = "0.1.0"
+edition = "2026"
+
+[dependencies]
+sql = { path = "../kavach-sql/packages/sql" }     # what every SQL driver shares
+
+[test]
+time_budget = "10s"     # PBKDF2 runs up to 100 000 rounds

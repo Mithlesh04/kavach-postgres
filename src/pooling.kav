@@ -1,0 +1,79 @@
+// A pool's methods: taking and giving back connections, and what a
+// program does through one at its start (migrations, readiness).
+
+use std.net
+use pg.{Client, PgError, Pool, sql}
+use migrations
+use migrations.{Migration}
+
+/// Holds a connection taken by `using`. When the task is cancelled before
+/// `using` gives it back, the lease's `drop` closes the connection and
+/// frees its slot (spec 9.6), so the pool never loses one.
+type Lease: Drop {
+    db: Client
+    pool: Pool
+    done: Shared<Bool>
+
+    fn drop(self) uses Net {
+        if not self.done.get() {
+            self.pool.discard(self.db)
+        }
+    }
+}
+
+extend Pool {
+    /// A connection: an idle one, or a new one. Waits while all are taken:
+    /// for ever, or at most `within`, then fails with `PgError.Busy`.
+    pub fn take(self, within: Duration? = none) -> Client ! PgError uses Net {
+        if let w = within {
+            return (try self.inner.take_within(w)) ?? fail PgError.Busy(waited: w)
+        }
+        try self.inner.take()
+    }
+
+    /// Gives `db` back. A transaction left open is rolled back and the
+    /// session is reset, so nothing of one task reaches the next; a broken
+    /// connection, or one given back in the middle of a query, is closed.
+    pub fn give(self, db: Client) uses Net {
+        self.inner.give(db)
+    }
+
+    /// Closes `db`, taken from this pool, and frees its slot.
+    fn discard(self, db: Client) uses Net {
+        self.inner.discard(db)
+    }
+
+    /// Runs `work` on a connection from the pool and gives it back, whether
+    /// `work` succeeds or fails, so a connection is never lost on an error
+    /// path. A task cancelled inside `work` closes it and frees its slot.
+    /// `within` bounds the wait for a connection, as `take`'s does.
+    ///
+    /// ```kavach
+    /// const orders = try p.using(db => try db.query<Order>(sql"select id, item from orders where owner = $1", [json.of(owner)]))
+    /// ```
+    pub fn using<T>(self, work: fn(Client) -> T ! PgError uses Net, within: Duration? = none) -> T ! PgError uses Net {
+        const db = try self.take(within: within)
+        const lease = Lease(db: db, pool: self, done: Shared(false))
+        const out = work(db) catch e => {
+            lease.done.update(_ => true)
+            self.give(db)
+            fail e
+        }
+        lease.done.update(_ => true)
+        self.give(db)
+        out
+    }
+
+    /// Applies migrations through one of the pool's connections, given
+    /// back afterwards (`pg.migrate`). For a program's start.
+    pub fn migrate(self, list: [Migration]) -> Int ! PgError uses Net {
+        try self.using<Int>(db => try migrations.run(db, list))
+    }
+
+    /// Whether the database answers: takes a connection, runs `select 1`
+    /// and gives it back. For a readiness check; `within` bounds the wait
+    /// for a connection when every one is taken.
+    pub fn ping(self, within: Duration? = none) ! PgError uses Net {
+        const _ = try self.using<Int>(db => try db.exec(sql"select 1"), within: within)
+    }
+}

@@ -1,0 +1,105 @@
+// Arrays as PostgreSQL writes them: every array type pg knows, nesting,
+// quoting, NULL, bounds, and text that isn't an array.
+
+use values
+
+fn texts(items: [String?]) -> Json {
+    json.of(items.map(t => json.of(t)))
+}
+
+fn same(t: String?) -> Json {
+    json.of(t)
+}
+
+test "every array type pg knows names its element type" {
+    const cases: [(Int, Int)] = [
+        (1000, 16), (1001, 17), (1002, 18), (1003, 19), (1005, 21), (1007, 23), (1009, 25), (1014, 1042),
+        (1015, 1043), (1016, 20), (1021, 700), (1022, 701), (1028, 26), (1040, 829), (1041, 869),
+        (651, 650), (775, 774), (791, 790), (1115, 1114), (1182, 1082), (1183, 1083), (1185, 1184),
+        (1187, 1186), (1231, 1700), (1270, 1266), (1561, 1560), (1563, 1562), (143, 142), (199, 114),
+        (2951, 2950), (3643, 3614), (3807, 3802),
+    ]
+    for (array, elem) in cases {
+        assert (array, element(array)) == (array, elem)
+    }
+}
+
+test "scalar types and unknown types are not arrays" {
+    for oid in [0, 16, 23, 25, 142, 600, 1020, 3808, 99_999, -1] {
+        assert (oid, element(oid)) == (oid, none)
+    }
+}
+
+test "array text in every form PostgreSQL writes" {
+    const cases: [(String, Json)] = [
+        ("{}", json.of([])),
+        ("{a}", texts(["a"])),
+        ("{a,b,c}", texts(["a", "b", "c"])),
+        ("{NULL}", texts([none])),
+        ("{null,NuLl}", texts([none, none])),
+        (`\{"NULL"}`, texts(["NULL"])),
+        (`\{""}`, texts([""])),
+        (`\{"a b","c,d","\{e}"}`, texts(["a b", "c,d", "{e}"])),
+        (`\{"q\\"x","b\\\\s"}`, texts([`q"x`, `b\\s`])),
+        ("{ a , b }", texts(["a", "b"])),
+        ("{漢字,naïve}", texts(["漢字", "naïve"])),
+        ("{{1,2},{3,4}}", json.of([texts(["1", "2"]), texts(["3", "4"])])),
+        ("{{{1}},{{2}}}", json.of([json.of([texts(["1"])]), json.of([texts(["2"])])])),
+        ("{{NULL,a},{b,NULL}}", json.of([texts([none, "a"]), texts(["b", none])])),
+        ("{{}}", json.of([json.of([])])),
+        ("[0:1]={a,b}", texts(["a", "b"])),
+        ("[-2:-1]={a,b}", texts(["a", "b"])),
+        ("[1:2][1:1]={{a},{b}}", json.of([texts(["a"]), texts(["b"])])),
+    ]
+    for (text, want) in cases {
+        assert (text, parse(text, same)) == (text, want)
+    }
+}
+
+test "text that isn't an array gives none" {
+    const cases = [
+        "", "a", "{", "}", "{a", "{a,b", `\{"a}`, "{a}x", "{a}{b}", "{{a}", "[0:1]", "[0:1]=",
+        "[0:1]=a", "(a,b)", "{a;b}x",
+    ]
+    for text in cases {
+        assert (text, parse(text, same)) == (text, none)
+    }
+}
+
+test "elements are read by the element type's reader" {
+    const cases: [(String, Int, Json)] = [
+        ("{1,NULL,-3}", 1007, json.of([json.of(1), json.of(none), json.of(-3)])),
+        ("{t,f,NULL}", 1000, json.of([json.of(true), json.of(false), json.of(none)])),
+        ("{1.5,NaN,-Infinity}", 1022, json.of([json.of(1.5), json.of("NaN"), json.of("-Infinity")])),
+        ("{0.10,12345678901234567890}", 1231, json.of([json.parse("0.10") catch _ => json.of(0), json.parse("12345678901234567890") catch _ => json.of(0)])),
+        (`\{"\\\\x6869",NULL}`, 1001, json.of([json.of("aGk="), json.of(none)])),
+        (`\{"2024-01-02 03:04:05+00"}`, 1185, json.of([json.of("2024-01-02T03:04:05+00:00")])),
+        (`\{"2024-01-02 03:04:05"}`, 1115, json.of([json.of("2024-01-02T03:04:05")])),
+        ("{2024-01-02,2024-02-29}", 1182, json.of([json.of("2024-01-02"), json.of("2024-02-29")])),
+        ("{PT1H,NULL,P-1D}", 1187, json.of([json.of("PT1H"), json.of(none), json.of("P-1D")])),
+        (`\{"\{\\"a\\": 1}",NULL}`, 3807, json.of([json.parse(`\{"a": 1}`) catch _ => json.of(0), json.of(none)])),
+        ("{0190163d-8694-739b-aea5-966c26f8ad91}", 2951, json.of([json.of("0190163d-8694-739b-aea5-966c26f8ad91")])),
+        ("{10.0.0.1,::1}", 1041, json.of([json.of("10.0.0.1"), json.of("::1")])),
+        ("{{1,2},{3,NULL}}", 1007, json.of([json.of([json.of(1), json.of(2)]), json.of([json.of(3), json.of(none)])])),
+    ]
+    for (text, oid, want) in cases {
+        assert (text, oid, values.value(text, oid)) == (text, oid, want)
+    }
+}
+
+test "an array column whose text isn't an array keeps the text" {
+    assert values.value("{1,2", 1007) == json.of("{1,2")
+}
+
+test "what pg sends as an array, PostgreSQL's own reading gives back" {
+    const lists: [(Json, Int)] = [
+        (json.of([]), 1009),
+        (json.of([json.of("a b"), json.of(none), json.of(`q"`), json.of("{x}"), json.of(`b\\`), json.of("NULL"), json.of("")]), 1009),
+        (json.of([json.of([1, 2]), json.of([3, 4])]), 1007),
+        (json.of([json.of("aGk="), json.of(none)]), 1001),
+    ]
+    for (v, oid) in lists {
+        const text = values.param(v, oid) ?? panic("no text")
+        assert (text, values.value(text, oid)) == (text, v)
+    }
+}

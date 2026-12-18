@@ -1,0 +1,249 @@
+// Checks for each finding of docs/audit.md that needs a live server:
+// timeouts, a killed connection, transactions that fail, the pool's reset,
+// COPY, values kept out of errors, size limits, error positions after
+// non-ASCII text, stale prepared queries, and the encoding.
+
+use pg
+use pg.{sql, script}
+use pg.{Settings, PgError, Client, Query}
+use std.json
+use std.time
+use story
+
+type One {
+    n: Int
+}
+
+type Path {
+    search_path: String
+}
+
+fn settings(secret password: String, timeout: Duration, statements: Int, max_result: Int) -> Settings {
+    Settings(address: "127.0.0.1:55432", user: "kv", password: password, database: "kv", tls: false, timeout: timeout, statements: statements, max_result: max_result)
+}
+
+fn one(db: Client, q: Query) -> Int ! PgError uses Net {
+    (try db.query<One>(q, []))[0].n
+}
+
+/// The server cancels a statement past `timeout`; the connection stays usable.
+fn timeouts(secret password: String) ! PgError uses Net, Console {
+    const db = try pg.connect(settings(password, 1.seconds, 256, 268_435_456))
+    story.refused(db, sql"select pg_sleep(3)", [], "57014")
+    assert (try one(db, sql"select 1 as n")) == 1
+    db.close()
+}
+
+/// A connection the server kills is reported, marked broken, and replaced
+/// by the pool.
+fn killed(secret password: String) ! PgError uses Net, Console {
+    const p = try pg.pool(settings(password, 30.seconds, 256, 268_435_456), size: 1)
+    const victim = try p.take()
+    const pid = try one(victim, sql"select pg_backend_pid() as n")
+    const killer = try pg.connect(settings(password, 30.seconds, 256, 268_435_456))
+    const _ = try killer.exec(sql"select pg_terminate_backend($1)", [json.of(pid)])
+    killer.close()
+    const failed = victim.exec(sql"select 1") catch e => {
+        print(pg.explain(e, sql"select 1"))
+        -1
+    }
+    assert failed == -1 and victim.status() == "X"
+    p.give(victim)
+    const fresh = try p.take()
+    assert (try one(fresh, sql"select 1 as n")) == 1
+    p.give(fresh)
+}
+
+/// A transaction whose statement failed is rolled back even if the work
+/// caught the error; a nested one undoes only itself.
+fn transactions(db: Client) ! PgError uses Net, Console {
+    const _ = try db.exec(sql"create temp table tx_t (a int unique)")
+    const swallowed = pg.transaction(db, tx => {
+        const _ = try tx.exec(sql"insert into tx_t values (1)")
+        const _ = tx.exec(sql"insert into tx_t values (1)") catch _ => 0
+        1
+    }) catch e => {
+        print(pg.explain(e))
+        -1
+    }
+    assert swallowed == -1
+    assert (try one(db, sql"select count(*)::int as n from tx_t")) == 0
+    const outer = try pg.transaction(db, tx => {
+        const _ = try tx.exec(sql"insert into tx_t values (10)")
+        const inner = pg.transaction(tx, t2 => {
+            const _ = try t2.exec(sql"insert into tx_t values (11)")
+            try t2.exec(sql"select nope")
+        }) catch _ => -1
+        assert inner == -1
+        2
+    })
+    assert outer == 2
+    assert (try one(db, sql"select count(*)::int as n from tx_t")) == 1
+    assert db.status() == "I"
+}
+
+/// Settings, temp tables and the like don't reach the pool's next user.
+fn reset(secret password: String) ! PgError uses Net, Console {
+    const p = try pg.pool(settings(password, 30.seconds, 256, 268_435_456), size: 1)
+    const a = try p.take()
+    const _ = try a.exec(sql"set search_path = nowhere")
+    const _ = try a.exec(sql"create temp table secret_t (a int)")
+    p.give(a)
+    const b = try p.take()
+    const path = try b.query<Path>(sql"show search_path", [])
+    print(`search_path after reset: {path[0].search_path}`)
+    assert path[0].search_path.contains("public")
+    story.refused(b, sql"select * from secret_t", [], "42P01")
+    p.give(b)
+}
+
+/// COPY is refused cleanly, and the connection stays usable.
+fn copy(db: Client) ! PgError uses Net, Console {
+    story.refused(db, sql"copy (select 1) to stdout", [], "COPY TO STDOUT")
+    const _ = try db.exec(sql"create temp table copy_t (a int)")
+    story.refused(db, sql"copy copy_t from stdin", [], "COPY")
+    assert (try one(db, sql"select 1 as n")) == 1
+}
+
+/// A value the server quotes in a data error stays out of the error.
+fn redacted(db: Client) ! PgError uses Net, Console {
+    const q = sql"select $1::uuid"
+    const n = db.exec(q, [json.of("secret-token-123")]) catch e => {
+        const text = pg.explain(e, q)
+        print(text)
+        assert not text.contains("secret-token-123")
+        return
+    }
+    panic(`expected an error, got {n}`)
+}
+
+/// NUL characters, too many parameters and huge answers are refused.
+fn limits(secret password: String, db: Client) ! PgError uses Net, Console {
+    story.refused(db, pg.dynamic(`select 1\u{0}`), [], "NUL")
+    story.refused(db, pg.dynamic("select $65536"), [], "$65536")
+    story.connect_refused(Settings(address: "127.0.0.1:55432", user: `kv\u{0}x`, password: password, database: "kv", tls: false), "Settings")
+    const small = try pg.connect(settings(password, 30.seconds, 256, 10_000))
+    story.refused(small, sql"select repeat('x', 100) from generate_series(1, 1000)", [], "max_result")
+    assert small.status() == "X"
+    small.close()
+}
+
+/// The mark goes under the right word after non-ASCII text: positions
+/// count characters, not bytes.
+fn positions(db: Client) ! PgError uses Net, Console {
+    const q = sql"select 'héllo wörld 😀', nope"
+    const n = db.exec(q) catch e => {
+        const text = pg.explain(e, q)
+        print(text)
+        const lines = text.lines()
+        assert lines[2].index_of("^") == lines[1].index_of("nope")
+        return
+    }
+    panic(`expected an error, got {n}`)
+}
+
+/// A cached query after DISCARD ALL, eviction from a small cache, and a
+/// stale one inside a transaction (an error, not a retry).
+fn statements(secret password: String) ! PgError uses Net, Console {
+    const db = try pg.connect(settings(password, 30.seconds, 2, 268_435_456))
+    for i in 1..=5 {
+        assert (try one(db, pg.dynamic(`select {i} as n`))) == i
+    }
+    assert (try one(db, sql"select 1 as n")) == 1
+    const _ = try db.exec(sql"discard all")
+    assert (try one(db, sql"select 1 as n")) == 1
+    db.close()
+    const big = try pg.connect(settings(password, 30.seconds, 256, 268_435_456))
+    const _ = try big.exec(sql"create temp table st_t (a int)")
+    const _ = try big.exec(sql"insert into st_t values (1)")
+    assert (try big.query<One>(sql"select a as n from st_t", [])).len() == 1
+    const _ = try big.exec(sql"begin")
+    const _ = try big.exec(sql"alter table st_t alter column a type bigint")
+    story.refused(big, sql"select a as n from st_t", [], "0A000")
+    const _ = try big.exec(sql"rollback")
+    big.close()
+}
+
+/// A session whose transaction sits idle too long is closed by the server;
+/// the error says why.
+fn idle_timeout(secret password: String) ! PgError uses Net, Console, Clock {
+    const db = try pg.connect(settings(password, 30.seconds, 256, 268_435_456))
+    const _ = try db.exec(sql"set idle_in_transaction_session_timeout = 500")
+    const _ = try db.exec(sql"begin")
+    time.sleep(1500.ms)
+    story.refused(db, sql"select 1", [], "25P03")
+    assert db.status() == "X"
+    db.close()
+}
+
+/// A switch away from UTF-8 is refused.
+fn encoding(secret password: String) ! PgError uses Net, Console {
+    const db = try pg.connect(settings(password, 30.seconds, 256, 268_435_456))
+    story.refused(db, sql"set client_encoding = 'LATIN1'", [], "UTF-8")
+    assert db.status() == "X"
+    db.close()
+}
+
+type Text {
+    t: String
+}
+
+/// A 5 MB value goes there and back whole.
+fn large(db: Client) ! PgError uses Net, Console {
+    const big = "é".repeat(2_500_000)
+    const back = try db.query<Text>(sql"select $1::text as t", [json.of(big)])
+    assert back[0].t == big
+}
+
+/// The most values one query takes, 65,535, all arrive.
+fn many_params(db: Client) ! PgError uses Net, Console {
+    let rows: [String] = []
+    let params: [Json] = []
+    for i in 1..=65_535 {
+        rows.push("($" + `{i}::int)`)
+        params.push(json.of(i))
+    }
+    const q = pg.dynamic(`select count(*)::int as n from (values {rows.join(", ")}) v`)
+    assert (try db.query<One>(q, params))[0].n == 65_535
+    print("65 535 parameters: all arrived")
+}
+
+fn sleeper(db: Client) -> Int ! PgError uses Net {
+    try db.exec(sql"select pg_sleep(5)")
+}
+
+/// Another task stops a running statement with `cancel`; the connection
+/// stays usable.
+fn cancels(secret password: String) ! PgError uses Net, Console, Clock {
+    const db = try pg.connect(settings(password, 30.seconds, 256, 268_435_456))
+    const started = time.monotonic_ms()
+    const t = spawn sleeper(db)
+    time.sleep(700.ms)
+    try db.cancel()
+    const r = t.wait() catch e => {
+        print(`cancelled: {e}`)
+        assert `{e}`.contains("57014")
+        -1
+    }
+    assert r == -1 and time.monotonic_ms() - started < 4_000
+    assert (try one(db, sql"select 1 as n")) == 1
+    db.close()
+}
+
+pub fn run(secret password: String, db: Client) ! PgError uses Net, Console, Clock {
+    try timeouts(password)
+    try cancels(password)
+    try killed(password)
+    try transactions(db)
+    try reset(password)
+    try copy(db)
+    try redacted(db)
+    try limits(password, db)
+    try many_params(db)
+    try positions(db)
+    try statements(password)
+    try idle_timeout(password)
+    try encoding(password)
+    try large(db)
+    print("safety: all good")
+}

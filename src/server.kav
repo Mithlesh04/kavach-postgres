@@ -1,0 +1,190 @@
+// The server's errors, read safely: the fields that name things, never the
+// ones that can hold values. Pure.
+
+use syntax
+use sql
+
+/// An error the server sent. `code` is the SQLSTATE (`23505`), `name` its
+/// condition name (`unique_violation`). `position` is where in the SQL the
+/// problem is, counting characters from 1; 0 when the error has none.
+/// The server's `detail` and `where` fields are left out on purpose: they
+/// can repeat values (`Key (email)=(a@b.c) already exists`).
+pub(out) type ServerError {
+    pub code: String
+    pub name: String
+    pub message: String
+    pub hint: String = ""
+    pub position: Int = 0
+    pub schema: String = ""
+    pub table: String = ""
+    pub column: String = ""
+    pub datatype: String = ""
+    pub constraint: String = ""
+}
+
+/// An error from its fields, as the protocol sends them (one letter each).
+pub(out) fn from_fields(fields: {String: String}) -> ServerError
+    example from_fields({"C": "42P01", "M": `relation "x" does not exist`, "P": "15"}).position == 15
+    example from_fields({"C": "23505", "M": "dup", "D": "Key (email)=(a@b.c) already exists"}).hint == ""
+    example from_fields({"C": "23505", "M": "dup"}).name == "unique_violation"
+    example from_fields({"C": "22P02", "M": `invalid input syntax for type uuid: "secret-token"`}).message == "invalid input syntax for type uuid"
+{
+    const code = fields.get("C") ?? ""
+    ServerError(
+        code: code,
+        name: condition(code),
+        message: sql.clean(without_value(code, fields.get("M") ?? "")),
+        hint: sql.clean(fields.get("H") ?? ""),
+        position: Int(fields.get("P") ?? "0") catch _ => 0,
+        schema: fields.get("s") ?? "",
+        table: fields.get("t") ?? "",
+        column: fields.get("c") ?? "",
+        datatype: fields.get("d") ?? "",
+        constraint: fields.get("n") ?? "",
+    )
+}
+
+/// A data error's message without the value it quotes: PostgreSQL writes
+/// `invalid input syntax for type uuid: "<the value>"` for class 22, and
+/// the value can be private.
+fn without_value(code: String, message: String) -> String
+    example without_value("22P02", `invalid input syntax for type integer: "lots"`) == "invalid input syntax for type integer"
+    example without_value("42P01", `relation "x" does not exist`) == `relation "x" does not exist`
+{
+    if not code.starts_with("22") {
+        return message
+    }
+    if let at = message.index_of(`: "`) {
+        return message[:at]
+    }
+    message
+}
+
+/// The condition name of the SQLSTATE codes programs meet most; the code
+/// itself for the others.
+pub(out) fn condition(code: String) -> String
+    example condition("42P01") == "undefined_table"
+    example condition("99999") == "99999"
+{
+    const names = {
+        "08006": "connection_failure", "0A000": "feature_not_supported", "21000": "cardinality_violation",
+        "22001": "string_data_right_truncation", "22003": "numeric_value_out_of_range", "22007": "invalid_datetime_format",
+        "22012": "division_by_zero", "22023": "invalid_parameter_value", "22P02": "invalid_text_representation", "23502": "not_null_violation",
+        "23503": "foreign_key_violation", "23505": "unique_violation", "23514": "check_violation",
+        "25P02": "in_failed_sql_transaction", "25P03": "idle_in_transaction_session_timeout", "57P05": "idle_session_timeout", "28000": "invalid_authorization_specification", "28P01": "invalid_password",
+        "3D000": "invalid_catalog_name", "3F000": "invalid_schema_name", "40001": "serialization_failure",
+        "40P01": "deadlock_detected", "42501": "insufficient_privilege", "42601": "syntax_error",
+        "42602": "invalid_name", "42702": "ambiguous_column", "42703": "undefined_column",
+        "42704": "undefined_object", "42710": "duplicate_object", "42725": "ambiguous_function",
+        "42803": "grouping_error", "42804": "datatype_mismatch", "42809": "wrong_object_type",
+        "42830": "invalid_foreign_key", "42883": "undefined_function", "42P01": "undefined_table", "42P02": "undefined_parameter",
+        "42P07": "duplicate_table", "42P08": "ambiguous_parameter", "42P18": "indeterminate_datatype",
+        "53300": "too_many_connections", "55P03": "lock_not_available", "57014": "query_canceled",
+        "57P01": "admin_shutdown", "57P03": "cannot_connect_now", "08P01": "protocol_violation",
+    }
+    names.get(code) ?? code
+}
+
+/// What to do about an error, in plain words, when the server gives no
+/// hint of its own.
+pub(out) fn advice(e: ServerError) -> String
+    example advice(ServerError(code: "3D000", name: "invalid_catalog_name", message: "m")).contains("database")
+    example advice(ServerError(code: "42P01", name: "undefined_table", message: "m", hint: "h")) == "h"
+{
+    if not e.hint.is_empty() {
+        return e.hint
+    }
+    if e.code == "08P01" and e.message.contains("startup parameter") {
+        return "a connection pooler (PgBouncer) refused a setting: set Settings.via_pooler to true"
+    }
+    match e.code {
+        "3D000" => "no database has that name: check `Settings.database` (psql lists them with \l)",
+        "28P01" => "the user name or password is wrong: check `Settings.user` and the password",
+        "28000" => "the server doesn't let this user in from here: check pg_hba.conf, and that the user may sign in",
+        "42P01" => "check the table's name and schema, and that the migration creating it has run",
+        "42703" => `check the column's name; text values take single quotes ('x'), double quotes ("x") name a column`,
+        "42883" => "no function takes these argument types: check its name, or cast the arguments ($1::int)",
+        "42601" => "the SQL can't be read here: check the words just before the mark",
+        "42P18" => "the server can't tell a parameter's type: cast it, as in $1::text",
+        "42804" => "a value has the wrong type for its place: cast it, or change the record's field type",
+        "23505" => "a row with this key already exists",
+        "23503" => "the row refers to a row that doesn't exist, or is still referred to",
+        "23502" => "a column that can't be NULL was given none",
+        "25P02" => "an earlier statement in this transaction failed: roll it back first",
+        "40001" => "two transactions clashed: run this one again",
+        "40P01" => "two transactions waited on each other: run this one again",
+        "53300" => "the server has no free connections: use fewer, or a pool",
+        "0A000" => "the server can't do this; after a migration, a prepared query may need preparing again",
+        _ => "",
+    }
+}
+
+/// The error as a problem in the SQL: at its position, or at the start
+/// when it has none.
+pub(out) fn as_problem(e: ServerError, sql: String) -> LiteralProblem
+    example as_problem(ServerError(code: "42P01", name: "undefined_table", message: `relation "ordrs" does not exist`, position: 15), "select * from ordrs").length == 5
+{
+    const at = if e.position > 0 { e.position - 1 } else { 0 }
+    LiteralProblem(at: at, length: word_length(sql, at), message: `{e.code} ({e.name}): {e.message}`, hint: advice(e))
+}
+
+/// How long the name, number or quoted piece at `at` is: what a mark goes
+/// under. 1 for anything else.
+fn word_length(sql: String, at: Int) -> Int
+    example word_length("select * from ordrs where", 14) == 5
+    example word_length(`select "a b" x`, 7) == 5
+    example word_length("x", 5) == 1
+{
+    const cs = sql.chars()
+    if at < 0 or at >= cs.len() {
+        return 1
+    }
+    const c = cs[at]
+    let end = at + 1
+    if c == '"' {
+        while end < cs.len() and cs[end] != '"' {
+            end += 1
+        }
+        return (end - at + 1).min(cs.len() - at)
+    }
+    const wordy = (cc: Char) => (cc >= 'a' and cc <= 'z') or (cc >= 'A' and cc <= 'Z') or (cc >= '0' and cc <= '9') or cc == '_' or cc == '.' or Int(cc) >= 128
+    if wordy(c) {
+        while end < cs.len() and wordy(cs[end]) {
+            end += 1
+        }
+    }
+    end - at
+}
+
+/// Whether an error says a prepared query is out of date: its result's
+/// type changed, or the server forgot it.
+pub(out) fn stale(e: ServerError) -> Bool
+    example stale(ServerError(code: "0A000", name: "feature_not_supported", message: "cached plan must not change result type"))
+    example not stale(ServerError(code: "0A000", name: "feature_not_supported", message: "other"))
+{
+    (e.code == "0A000" and e.message.contains("cached plan")) or e.code == "26000"
+}
+
+/// Whether an error may come from a prepared query whose column changed
+/// its type since: types that don't go together, or a value that isn't one
+/// of the type the query was prepared with (class 22, data exceptions).
+pub(out) fn retyped(e: ServerError) -> Bool
+    example retyped(ServerError(code: "42804", name: "datatype_mismatch", message: "m"))
+    example retyped(ServerError(code: "22003", name: "numeric_value_out_of_range", message: "m"))
+    example not retyped(ServerError(code: "42703", name: "undefined_column", message: "m"))
+{
+    e.code == "42804" or e.code == "42883" or e.code.starts_with("22")
+}
+
+/// The error as people read it: the SQL with the problem marked when the
+/// error has a position, and what to do about it.
+pub(out) fn explain(e: ServerError, text: String) -> String
+    example explain(ServerError(code: "3D000", name: "invalid_catalog_name", message: "m"), "").starts_with(`error: 3D000 (invalid_catalog_name): m\n  hint: `)
+{
+    if e.position > 0 and not text.is_empty() {
+        return sql.explain(text, as_problem(e, text))
+    }
+    const hint = advice(e)
+    const head = `error: {e.code} ({e.name}): {e.message}`
+    if hint.is_empty() { head } else { `{head}\n  hint: {hint}` }
+}

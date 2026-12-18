@@ -1,0 +1,69 @@
+// Every combination of the TLS settings against a server with TLS and one
+// without: TLS on or off, asked for first or direct, channel binding
+// required or not, the authority given or not, and a host name the
+// certificate names or not. Each either connects or is refused, as the
+// rules in `expected` say: never the other, and never a hang.
+
+use pg
+use pg.{sql}
+use pg.{Settings}
+
+type One {
+    n: Int
+}
+
+/// Whether pg connects with these settings. The TLS server's certificate
+/// names `localhost` only; both servers also take connections without TLS.
+/// Asked for first or direct makes no difference: the TLS server runs
+/// PostgreSQL 17, which takes both.
+fn expected(server_tls: Bool, host: String, tls: Bool, binding: Bool, roots: Bool) -> Bool
+    example expected(true, "localhost", true, true, true)
+    example not expected(true, "127.0.0.1", true, false, true)
+    example not expected(false, "127.0.0.1", false, true, true)
+    example expected(false, "127.0.0.1", false, false, false)
+{
+    if not tls {
+        // No TLS: nothing to bind to, and `direct_tls` means nothing.
+        return not binding
+    }
+    server_tls and host == "localhost" and roots
+}
+
+pub fn run(secret password: String, tls_port: Int, roots: String) uses Net, Console {
+    let checked = 0
+    // (server has TLS, port, hosts to try)
+    const servers: [(Bool, Int, [String])] = [(true, tls_port, ["localhost", "127.0.0.1"]), (false, 55_432, ["127.0.0.1"])]
+    for (server_tls, port, hosts) in servers {
+        for host in hosts {
+            for tls in [false, true] {
+                for direct in [false, true] {
+                    for binding in [false, true] {
+                        for with_roots in [false, true] {
+                            const s = Settings(
+                                address: `{host}:{port}`, user: "kv", password: password, database: "kv",
+                                tls: tls, direct_tls: direct, require_channel_binding: binding,
+                                roots: if with_roots { roots } else { "" }, connect_timeout: 5.seconds,
+                            )
+                            const label = `server tls {server_tls}, {host}, tls {tls}, direct {direct}, binding {binding}, roots {with_roots}`
+                            const want = expected(server_tls, host, tls, binding, with_roots)
+                            checked += 1
+                            const db = pg.connect(s) catch e => {
+                                if want {
+                                    panic(`{label}: refused, but should connect: {pg.explain(e)}`)
+                                }
+                                continue
+                            }
+                            const rows = db.query<One>(sql"select 1 as n") catch e => panic(`{label}: {pg.explain(e)}`)
+                            assert rows.len() == 1
+                            db.close()
+                            if not want {
+                                panic(`{label}: connected, but should be refused`)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    print(`tls matrix: {checked} combinations as expected`)
+}

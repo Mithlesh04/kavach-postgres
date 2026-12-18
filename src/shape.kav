@@ -1,0 +1,185 @@
+// Does a query's result fit the record its rows are read into? The
+// columns the server describes, against the record's JSON schema
+// (`json.schema<T>()`). Pure.
+
+use std.json
+use lex
+use lex.{TokenKind}
+use wire.{Column}
+use arrays
+use pg.{Query, sql}
+use sql.fit
+
+/// The JSON a column's values become when read (values.kav): `boolean`,
+/// `integer`, `number`, `string`, `bytes` (base64 text) for `bytea`, or
+/// `any` for JSON columns.
+pub(out) fn json_kind(oid: Int) -> String
+    example json_kind(23) == "integer"
+    example json_kind(1700) == "number"
+    example json_kind(3802) == "any"
+    example json_kind(1184) == "string"
+    example json_kind(1007) == "array"
+    example json_kind(17) == "bytes"
+{
+    if arrays.element(oid) != none {
+        return "array"
+    }
+    if oid == 16 {
+        return "boolean"
+    }
+    if [20, 21, 23, 26].contains(oid) {
+        return "integer"
+    }
+    if [700, 701, 1700].contains(oid) {
+        return "number"
+    }
+    if [114, 3802].contains(oid) {
+        return "any"
+    }
+    if oid == 17 {
+        return "bytes"
+    }
+    "string"
+}
+
+/// A column type's SQL name, for messages.
+pub(out) fn type_name(oid: Int) -> String
+    example type_name(23) == "integer"
+    example type_name(99_999) == "type 99999"
+{
+    const names = {
+        16: "boolean", 17: "bytea", 20: "bigint", 21: "smallint", 23: "integer", 25: "text", 26: "oid",
+        114: "json", 700: "real", 701: "double precision", 1007: "integer[]", 1009: "text[]", 1042: "char",
+        1043: "varchar", 1082: "date", 1083: "time", 1114: "timestamp", 1184: "timestamptz", 1186: "interval",
+        1700: "numeric", 2950: "uuid", 3802: "jsonb",
+    }
+    if let elem = arrays.element(oid) {
+        return `{type_name(elem)}[]`
+    }
+    names.get(oid) ?? `type {oid}`
+}
+
+/// The form of a type's text, as JSON Schema names it, for the types a
+/// Kavach record field asks a form of (`uuid.Uuid`, `time.Date`,
+/// `time.DateTime`, `time.Period`); "" for the rest.
+pub(out) fn text_format(oid: Int) -> String
+    example text_format(2950) == "uuid"
+    example text_format(1184) == "date-time"
+    example text_format(25) == ""
+{
+    {2950: "uuid", 1082: "date", 1114: "date-time", 1184: "date-time", 1186: "duration"}.get(oid) ?? ""
+}
+
+/// Every way `columns` don't fit the record described by `schema`
+/// (sql.fit), with each column's JSON kind and type name from its type.
+/// `nullable` says which columns may hold NULL, by name (columns from
+/// expressions are left out: the server can't tell).
+pub(out) fn compare(text: String, columns: [Column], schema: Json, nullable: {String: Bool}) -> [LiteralProblem] {
+    fit.compare(text, columns.map(c => fit.Column(name: c.name, kind: json_kind(c.type_oid), type_name: type_name(c.type_oid), nullable: nullable.get(c.name), format: text_format(c.type_oid))), schema)
+}
+
+/// Where parameter `$n` first appears in `sql`; the start when it doesn't.
+fn param_at(sql: String, n: Int) -> Int {
+    for t in lex.lex(sql).tokens {
+        if t.kind == TokenKind.Param and t.text == "$" + `{n}` {
+            return t.at
+        }
+    }
+    0
+}
+
+fn reads_as_int(text: String) -> Bool
+    example reads_as_int("12")
+    example not reads_as_int("x")
+{
+    const _ = Int(text) catch _ => return false
+    true
+}
+
+/// Text PostgreSQL reads as a number, its special ones included.
+fn reads_as_number(text: String) -> Bool
+    example reads_as_number("1.5")
+    example reads_as_number("-Infinity")
+    example not reads_as_number("")
+{
+    if ["nan", "infinity", "+infinity", "-infinity", "inf", "+inf", "-inf"].contains(text.trim().lower()) {
+        return true
+    }
+    const _ = Decimal(text) catch _ => return false
+    true
+}
+
+/// Values that can't fit their parameter's type (`types`, as the server
+/// described them), found before the query is sent. The values themselves
+/// never appear in a message.
+pub(out) fn check_params(sql: String, types: [Int], params: [Json]) -> [LiteralProblem]
+    example check_params("select $1", [23], [json.of(1)]) == []
+    example check_params("select $1", [23], [json.of("x")]).len() == 1
+    example check_params("select $1", [23], [json.of("12")]) == []
+    example check_params("select $1", [23], []).len() == 1
+{
+    if types.len() != params.len() {
+        const at = if params.len() < types.len() { param_at(sql, params.len() + 1) } else { 0 }
+        const wanted = if types.len() == 1 { "1 value" } else { `{types.len()} values` }
+        const hint = if types.len() == 1 { "give one value, for $1" } else if types.len() == 0 { "give no values: the query has no parameters" } else { `give one value for each of $1 to ${types.len()}, in order` }
+        return [LiteralProblem(at: at, length: 2, message: `the query takes {wanted}, but {params.len()} {if params.len() == 1 { "was" } else { "were" }} given`, hint: hint)]
+    }
+    let out: [LiteralProblem] = []
+    for (i, oid) in types.enumerate() {
+        const v = params[i]
+        if v.is_null() {
+            continue
+        }
+        const kind = json_kind(oid)
+        const text = v.text()
+        const fits = match kind {
+            "integer" => v.int() != none or reads_as_int(text ?? ""),
+            "number" => v.decimal() != none or reads_as_number(text ?? ""),
+            "boolean" => v.bool() != none or ["true", "false", "t", "f", "yes", "no", "y", "n", "on", "off", "1", "0"].contains((text ?? "").trim().lower()),
+            "string" => text != none or v.int() != none or v.float() != none or v.bool() != none,
+            "bytes" => text != none,
+            _ => true,
+        }
+        if not fits {
+            out.push(LiteralProblem(at: param_at(sql, i + 1), length: `${i + 1}`.len(), message: `${i + 1} is {type_name(oid)}, but its value doesn't fit that type`, hint: "give a value of that type, or cast the parameter in SQL"))
+        }
+    }
+    out
+}
+
+/// The tables a session can see without naming a schema.
+pub(out) fn tables_sql() -> Query {
+    sql"select table_name::text as name from information_schema.tables where table_schema = any(current_schemas(false))"
+}
+
+/// Whether a table's column (`$1` the table's id, `$2` the column's
+/// number) may hold NULL.
+pub(out) fn nullable_sql() -> Query {
+    sql"select not attnotnull as nullable from pg_attribute where attrelid = $1 and attnum = $2"
+}
+
+/// The Bool in field `name` of the first of `rows`; false when there is
+/// none.
+pub(out) fn flag(rows: [Json], name: String) -> Bool
+    example flag([json.of({"nullable": json.of(true)})], "nullable")
+    example not flag([], "nullable")
+{
+    if rows.is_empty() {
+        return false
+    }
+    ((rows[0].object() ?? {:}).get(name) ?? json.of(false)).bool() ?? false
+}
+
+/// `problem` for a missing table, with the closest name among `tables`
+/// (rows with a `name` field) when one is close enough to be a typo.
+pub(out) fn suggest_table(problem: LiteralProblem, message: String, tables: [Json]) -> LiteralProblem {
+    const missing = message.split(`"`)
+    if missing.len() < 3 {
+        return problem
+    }
+    const names = tables.map(t => ((t.object() ?? {:}).get("name") ?? json.of("")).text() ?? "")
+    if let near = fit.closest(missing[1], names) {
+        return LiteralProblem(at: problem.at, length: problem.length, message: problem.message, hint: `did you mean "{near}"? {problem.hint}`)
+    }
+    problem
+}

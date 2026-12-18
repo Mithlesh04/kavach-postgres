@@ -1,0 +1,67 @@
+// Timestamps with a time zone, read in sessions set to zones with every
+// kind of offset: whole hours, half and quarter hours, negative ones, old
+// local mean time with seconds, and daylight saving time on both sides of
+// each change. Each moment must read as the same DateTime in every zone.
+
+use pg
+use pg.{sql}
+use pg.{Settings, PgError, Client}
+use std.json
+use std.time.{DateTime}
+
+type Moment {
+    utc: DateTime
+    local: DateTime
+}
+
+fn zones() -> [String] {
+    [
+        "UTC",
+        "Asia/Kolkata",
+        "Asia/Kathmandu",
+        "America/St_Johns",
+        "Pacific/Chatham",
+        "America/Sao_Paulo",
+        "Europe/Dublin",
+        "Australia/Lord_Howe",
+        "Pacific/Kiritimati",
+        "Pacific/Pago_Pago",
+    ]
+}
+
+/// Moments in UTC, as ISO 8601 text: the epoch, old local mean time (whose
+/// offsets have seconds), the days clocks change in Europe and the USA,
+/// a fraction of a second, and the 32-bit seconds' end.
+fn moments() -> [String] {
+    [
+        "1970-01-01T00:00:00",
+        "1900-01-01T00:00:00",
+        "1890-06-15T12:00:00",
+        "2024-03-31T00:59:59",
+        "2024-03-31T01:00:00",
+        "2024-10-27T00:59:59",
+        "2024-10-27T01:00:00",
+        "2024-03-10T06:59:59",
+        "2024-11-03T06:00:00",
+        "2024-07-01T12:00:00.123",
+        "2038-01-19T03:14:08",
+    ]
+}
+
+pub fn run(secret password: String) ! PgError uses Net, Console {
+    let checked = 0
+    for zone in zones() {
+        const db = try pg.connect(Settings(address: "127.0.0.1:55432", user: "kv", password: password, database: "kv", tls: false))
+        const _ = try db.exec(sql"select set_config('TimeZone', $1, false)", [json.of(zone)])
+        for at in moments() {
+            // `local` is a timestamp without a zone: the zone must not move it.
+            const got = (try db.query<Moment>(sql"select $1::timestamptz as utc, $2::timestamp as local", [json.of(`{at}+00:00`), json.of(at)]))[0]
+            if got.utc.iso() != got.local.iso() {
+                panic(`{zone}, {at}: read {got.utc.iso()} and {got.local.iso()}`)
+            }
+            checked += 1
+        }
+        db.close()
+    }
+    print(`zones: {zones().len()} zones × {moments().len()} moments, {checked} checks`)
+}

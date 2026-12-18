@@ -1,0 +1,158 @@
+// SCRAM-SHA-256 (RFC 5802, RFC 7677): how PostgreSQL checks a password
+// without it crossing the network, and how the client checks the server
+// knows it too. Pure; the hashing comes from Kavach's std.crypto.
+
+use std.crypto
+use std.base64
+use saslprep
+
+/// Why a SCRAM exchange is refused.
+pub(out) type ScramError = Malformed(reason: String) | WrongNonce | TooFewIterations(iterations: Int) | TooManyIterations(iterations: Int) | ServerNotProven
+
+/// What the server's first message says.
+pub(out) type ServerFirst {
+    pub text: String
+    pub nonce: String
+    pub salt: Bytes
+    pub iterations: Int
+
+    invariant iterations >= 1 and iterations <= max_iterations()
+}
+
+/// The client's last message, and the signature the server must send back.
+pub(out) type Final {
+    pub text: String
+    pub server_signature: Bytes
+}
+
+/// The fewest iterations accepted: fewer make stolen hashes cheap to crack.
+pub(out) fn min_iterations() -> Int
+    example min_iterations() == 4_096
+{
+    4_096
+}
+
+/// The most iterations accepted: more would let a hostile server make the
+/// client spend seconds of CPU on each connection.
+pub(out) fn max_iterations() -> Int
+    example max_iterations() == 100_000
+{
+    100_000
+}
+
+/// The client's first message without its header (`n=…,r=…`).
+pub(out) fn client_first_bare(user: String, nonce: String) -> String
+    example client_first_bare("user", "rOprNGfwEbeRWgbNEkqO") == "n=user,r=rOprNGfwEbeRWgbNEkqO"
+{
+    `n={user.replace("=", "=3D").replace(",", "=2C")},r={nonce}`
+}
+
+/// The client's first message: the GS2 `header`, which says whether the
+/// channel is bound (`p=tls-server-end-point,,`, `y,,` or `n,,`), then the
+/// bare part.
+pub(out) fn client_first(user: String, nonce: String, header: String = "n,,") -> String
+    example client_first("", "abc") == "n,,n=,r=abc"
+    example client_first("", "abc", header: "y,,") == "y,,n=,r=abc"
+{
+    `{header}{client_first_bare(user, nonce)}`
+}
+
+/// The server's first message, checked: its nonce must extend ours.
+pub(out) fn read_server_first(text: String, client_nonce: String) -> ServerFirst ! ScramError
+    example read_server_first("r=abcXYZ,s=QSXCR+Q6sek8bf92,i=4096", "abc").iterations == 4_096
+    example read_server_first("r=zzz,s=QSXCR+Q6sek8bf92,i=4096", "abc") fails ScramError.WrongNonce
+    example read_server_first("r=abcX,s=QSXCR+Q6sek8bf92,i=100", "abc") fails ScramError.TooFewIterations(iterations: 100)
+    example read_server_first("r=abcX,s=,i=4096", "abc") fails ScramError.Malformed(reason: "no salt")
+    example read_server_first("m=x,r=abcX,s=QSXCR+Q6sek8bf92,i=4096", "abc") fails ScramError.Malformed(reason: "a mandatory extension this client doesn't know")
+    example read_server_first("r=abcX,r=abcY,s=QSXCR+Q6sek8bf92,i=4096", "abc") fails ScramError.Malformed(reason: "the same part twice")
+{
+    let parts: {String: String} = {:}
+    for piece in text.split(",") {
+        if piece.len() < 2 or piece[1:2] != "=" {
+            fail ScramError.Malformed(reason: "a part that isn't name=value")
+        }
+        const name = piece[:1]
+        if name == "m" {
+            fail ScramError.Malformed(reason: "a mandatory extension this client doesn't know")
+        }
+        if parts.contains_key(name) {
+            fail ScramError.Malformed(reason: "the same part twice")
+        }
+        parts[name] = piece[2:]
+    }
+    if (parts.get("s") ?? "").is_empty() {
+        fail ScramError.Malformed(reason: "no salt")
+    }
+    const nonce = parts.get("r") ?? fail ScramError.Malformed(reason: "no nonce")
+    if not nonce.starts_with(client_nonce) or nonce.len() <= client_nonce.len() {
+        fail ScramError.WrongNonce
+    }
+    const salt = base64.decode(parts.get("s") ?? "", url: false) catch _ => fail ScramError.Malformed(reason: "a bad salt")
+    const iterations = Int(parts.get("i") ?? "") catch _ => fail ScramError.Malformed(reason: "bad iterations")
+    if iterations < min_iterations() {
+        fail ScramError.TooFewIterations(iterations: iterations)
+    }
+    if iterations > max_iterations() {
+        fail ScramError.TooManyIterations(iterations: iterations)
+    }
+    ServerFirst(text: text, nonce: nonce, salt: salt, iterations: iterations)
+}
+
+/// PBKDF2 with HMAC-SHA-256, one 32-byte block (RFC 8018).
+pub(out) fn pbkdf2(secret password: Bytes, salt: Bytes, iterations: Int) -> Bytes
+    require iterations >= 1 and iterations <= max_iterations()
+{
+    let u = crypto.hmac_sha256(password, salt + Bytes([0, 0, 0, 1]))
+    let out = u.to_list()
+    for _ in 1..iterations {
+        u = crypto.hmac_sha256(password, u)
+        const next = u.to_list()
+        for i in 0..32 {
+            out[i] = UInt8(Int(out[i]) ^ Int(next[i]))
+        }
+    }
+    Bytes(out)
+}
+
+/// `a` and `b`, byte by byte, exclusive or.
+fn xor(a: Bytes, b: Bytes) -> Bytes
+    require a.len() == b.len()
+    example xor(Bytes([1, 2]), Bytes([3, 2])) == Bytes([2, 0])
+{
+    const x = a.to_list()
+    const y = b.to_list()
+    let out: [UInt8] = []
+    for i in 0..x.len() {
+        out.push(UInt8(Int(x[i]) ^ Int(y[i])))
+    }
+    Bytes(out)
+}
+
+/// The client's final message, proving it knows `password`, prepared by
+/// SASLprep as the server prepared it. `binding` is
+/// the GS2 header and, for a bound channel, the certificate's hash: the
+/// server checks it matches its own, so a man in the middle is caught.
+pub(out) fn client_final(secret password: String, first_bare: String, server: ServerFirst, binding: Bytes = "n,,".bytes()) -> Final {
+    const salted = pbkdf2(saslprep.prepare(password).bytes(), server.salt, server.iterations)
+    const client_key = crypto.hmac_sha256(salted, "Client Key".bytes())
+    const stored_key = crypto.sha256(client_key)
+    const without_proof = `c={base64.encode(binding)},r={server.nonce}`
+    const auth_message = `{first_bare},{server.text},{without_proof}`
+    const proof = xor(client_key, crypto.hmac_sha256(stored_key, auth_message.bytes()))
+    const server_key = crypto.hmac_sha256(salted, "Server Key".bytes())
+    Final(
+        text: `{without_proof},p={base64.encode(proof)}`,
+        server_signature: crypto.hmac_sha256(server_key, auth_message.bytes()),
+    )
+}
+
+/// Checks the server's final message: it proves the server knew the password.
+pub(out) fn check_server_final(text: String, expected: Bytes) ! ScramError {
+    if not text.starts_with("v=") {
+        fail ScramError.ServerNotProven
+    }
+    const sent = base64.decode(text[2:]) catch _ => fail ScramError.ServerNotProven
+    if not crypto.equal(sent, expected) {
+        fail ScramError.ServerNotProven
+    }
+}

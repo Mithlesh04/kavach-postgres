@@ -1,0 +1,112 @@
+// TLS against a server whose certificate a private authority signed, for
+// `localhost` only (README.md says how to make one). Signs in and queries
+// through it, asking for TLS first and directly, with the channel bound to
+// the certificate; refuses an unknown authority, the wrong authority, and
+// a host name the certificate doesn't name. A fake server checks what pg
+// does with a forged answer to its request for TLS.
+
+use pg
+use tls_matrix
+use pg.{sql, script}
+use pg.{Settings, PgError}
+use std.fs
+use std.net
+use story
+
+type One {
+    n: Int
+}
+
+fn over_tls(address: String, secret password: String, roots: String) -> Settings {
+    Settings(address: address, user: "kv", password: password, database: "kv", roots: roots)
+}
+
+/// Runs the checks; `roots` is the authority's PEM, `other` another one.
+pub fn run(secret password: String, port: Int, roots: String, other: String) ! PgError uses Net, Console {
+    for direct in [false, true] {
+        const db = try pg.connect(over_tls(`localhost:{port}`, password, roots) with { direct_tls: direct })
+        const rows = try db.query<One>(sql"select 1 as n where current_setting('ssl') = 'on'", [])
+        assert rows.len() == 1
+        db.close()
+    }
+    // Bound to the certificate (SCRAM-SHA-256-PLUS): signing in succeeds
+    // only if the server offered it and our hash of its certificate
+    // matches its own.
+    const bound = try pg.connect(over_tls(`localhost:{port}`, password, roots) with { require_channel_binding: true })
+    assert (try bound.query<One>(sql"select 1 as n", [])).len() == 1
+    bound.close()
+    story.connect_refused(Settings(address: "127.0.0.1:55432", user: "kv", password: password, database: "kv", tls: false, require_channel_binding: true), "channel binding is required")
+    story.connect_refused(over_tls(`localhost:{port}`, password, ""), "network")
+    story.connect_refused(over_tls(`localhost:{port}`, password, other), "network")
+    story.connect_refused(over_tls(`127.0.0.1:{port}`, password, roots), "network")
+    story.connect_refused(over_tls("127.0.0.1:55432", password, roots), "doesn't offer TLS")
+    print("tls: all good")
+}
+
+/// Answers one connection's request for TLS with `reply`, then waits for
+/// the client to close.
+fn answer_once(l: Listener, reply: Bytes) ! NetError uses Net {
+    const c = try l.accept()
+    const _ = try c.read()
+    try c.write(reply)
+    const _ = c.read() catch _ => none
+    c.close()
+}
+
+/// A forged answer to the request for TLS stops pg before TLS: bytes
+/// after the `S` (CVE-2021-23222), and an error, which isn't shown
+/// (CVE-2024-10977).
+pub fn forged(secret password: String) ! NetError uses Net, Console {
+    const cases = [("SX", "CVE-2021-23222"), ("N", "doesn't offer TLS"), ("EFATAL: forged text", "isn't shown")]
+    for (reply, part) in cases {
+        const l = try net.listen("127.0.0.1:0")
+        const t = spawn answer_once(l, reply.bytes())
+        story.connect_refused(over_tls(l.address(), password, ""), part)
+        t.wait() catch _ => {}
+        l.close()
+    }
+    print("tls: forged answers refused")
+}
+
+/// A server whose certificate expired is refused. PostgreSQL 16 takes
+/// TLS asked for first, and refuses direct TLS with an error, not a hang.
+/// A certificate signed with SHA-384 binds the channel too.
+fn refused_servers(secret password: String, roots: String) uses Net, Console, Env {
+    const expired = Int(reveal(env("PG_TEST_EXPIRED_PORT") catch _ => "0")) catch _ => 0
+    if expired > 0 {
+        story.connect_refused(over_tls(`localhost:{expired}`, password, roots), "expired")
+    }
+    const old = Int(reveal(env("PG_TEST_OLD_PORT") catch _ => "0")) catch _ => 0
+    if old > 0 {
+        const db = pg.connect(over_tls(`localhost:{old}`, password, roots) with { require_channel_binding: true }) catch e => panic(pg.explain(e))
+        assert (db.query<One>(sql"select 1 as n where current_setting('ssl') = 'on'", []) catch e => panic(pg.explain(e))).len() == 1
+        db.close()
+        story.connect_refused(over_tls(`localhost:{old}`, password, roots) with { direct_tls: true }, "older than PostgreSQL 17")
+    }
+    // A certificate signed with SHA-384: the channel is bound with it.
+    const sha384 = Int(reveal(env("PG_TEST_SHA384_PORT") catch _ => "0")) catch _ => 0
+    if sha384 > 0 {
+        const db = pg.connect(over_tls(`localhost:{sha384}`, password, roots) with { require_channel_binding: true }) catch e => panic(pg.explain(e))
+        db.close()
+        print("tls: bound to a certificate signed with SHA-384")
+    }
+}
+
+/// The checks when `PG_TEST_ROOTS` names the authority's PEM file and
+/// `PG_TEST_TLS_PORT` the server's port; skipped otherwise.
+pub fn maybe(secret password: String) uses Net, Console, Env, Fs {
+    const roots_path = reveal(env("PG_TEST_ROOTS") catch _ => {
+        print("tls: skipped (set PG_TEST_ROOTS, see README.md)")
+        return
+    })
+    if roots_path.is_empty() {
+        print("tls: skipped (PG_TEST_ROOTS is empty)")
+        return
+    }
+    const port = Int(reveal(env("PG_TEST_TLS_PORT") catch _ => "55433")) catch _ => 55_433
+    const roots = fs.read_text(roots_path) catch e => panic(`can't read {roots_path}: {e}`)
+    const other = fs.read_text(roots_path.replace("ca.crt", "other.crt")) catch e => panic(`can't read other.crt: {e}`)
+    run(password, port, roots, other) catch e => panic(pg.explain(e))
+    tls_matrix.run(password, port, roots)
+    refused_servers(password, roots)
+}

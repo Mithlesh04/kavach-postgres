@@ -1,0 +1,178 @@
+// Server messages built by hand, read back.
+
+fn msg(kind: String, body: Bytes) -> Bytes {
+    kind.bytes() + wire.int32(body.len() + 4) + body
+}
+
+fn read_all(buf: Bytes) -> [Backend] ! WireError {
+    let out: [Backend] = []
+    let rest = buf
+    while true {
+        const r = (try next(rest)) ?? break
+        out.push(r.message)
+        rest = rest[r.used:]
+    }
+    out
+}
+
+test "a query's answer: columns, a row with a NULL, the tag, ready" {
+    const columns = wire.int16(2) +
+        wire.cstring("id") + wire.int32(0) + wire.int16(0) + wire.int32(23) + wire.int16(4) + wire.int32(-1) + wire.int16(0) +
+        wire.cstring("note") + wire.int32(0) + wire.int16(0) + wire.int32(25) + wire.int16(65_535) + wire.int32(-1) + wire.int16(0)
+    const row = wire.int16(2) + wire.int32(1) + "7".bytes() + wire.int32(-1)
+    const stream = msg("T", columns) + msg("D", row) + msg("C", wire.cstring("SELECT 1")) + msg("Z", "I".bytes())
+    const got = read_all(stream) catch e => panic(`{e}`)
+    assert got.len() == 4
+    assert got[0] == Backend.RowDescription(columns: [Column(name: "id", type_oid: 23), Column(name: "note", type_oid: 25)])
+    assert got[1] == Backend.DataRow(values: ["7", none])
+    assert got[2] == Backend.CommandComplete(tag: "SELECT 1")
+    assert got[3] == Backend.Ready(status: "I")
+}
+
+test "an answer cut in two waits for the rest" {
+    const whole = msg("C", wire.cstring("INSERT 0 3"))
+    assert (next(whole[:7]) catch e => panic(`{e}`)) == none
+    assert (next(whole) catch e => panic(`{e}`)) != none
+}
+
+test "an error from the server keeps its code and message" {
+    const body = "S".bytes() + wire.cstring("ERROR") + "C".bytes() + wire.cstring("23505") + "M".bytes() + wire.cstring("duplicate key") + Bytes([0])
+    const got = read_all(msg("E", body)) catch e => panic(`{e}`)
+    assert got == [Backend.ErrorResponse(fields: {"S": "ERROR", "C": "23505", "M": "duplicate key"})]
+}
+
+test "a server claiming a huge message is refused before anything is held" {
+    const huge = "D".bytes() + wire.int32(1_000_000_000)
+    let refused = false
+    const _r = next(huge) catch e => {
+        assert e == WireError.TooLarge(length: 1_000_000_000)
+        refused = true
+        none
+    }
+    assert refused
+}
+
+test "parameters travel apart from the SQL, NULL as length -1" {
+    const b = wire.bind("kv1", ["pen", none, "1; DROP TABLE orders"])
+    // B, length, portal "", statement "kv1", 0 formats, 3 values
+    assert b[:1] == "B".bytes()
+    assert b.index_of("1; DROP TABLE orders".bytes()) != none
+    assert b.index_of(wire.int32(-1)) != none
+}
+
+fn answer() -> Bytes {
+    const columns = wire.int16(1) + wire.cstring("n") + wire.int32(0) + wire.int16(0) + wire.int32(23) + wire.int16(4) + wire.int32(-1) + wire.int16(0)
+    const row = (n: String) => msg("D", wire.int16(1) + wire.int32(n.len()) + n.bytes())
+    const note = msg("A", wire.int32(7) + wire.cstring("orders") + wire.cstring("paid"))
+    msg("T", columns) + row("1") + row("22") + note + row("333") + msg("C", wire.cstring("SELECT 3")) + msg("Z", "I".bytes())
+}
+
+test "an answer split at any byte reads the same as whole" {
+    const whole = answer()
+    const all = frames(whole, 1) catch e => panic(`{e}`)
+    assert all.readies == 1 and all.messages.len() == 7 and all.rest.is_empty()
+    for k in 0..whole.len() {
+        const first = frames(whole[:k], 1) catch e => panic(`{e}`)
+        const second = frames(first.rest + whole[k:], 1) catch e => panic(`{e}`)
+        assert [first.messages, second.messages].flat_map(m => m) == all.messages
+        assert first.readies + second.readies == 1
+    }
+}
+
+test "a value length below -1 is refused" {
+    const row = msg("D", wire.int16(1) + wire.int32(-5))
+    const got = read_all(row) catch _ => []
+    assert got.is_empty()
+}
+
+/// A well-formed body for each message kind pg reads.
+fn bodies() -> [(String, Bytes)] {
+    const columns = wire.int16(1) + wire.cstring("n") + wire.int32(0) + wire.int16(0) + wire.int32(23) + wire.int16(4) + wire.int32(-1) + wire.int16(0)
+    const err = "S".bytes() + wire.cstring("ERROR") + "C".bytes() + wire.cstring("42P01") + "M".bytes() + wire.cstring("no table") + Bytes([0])
+    [
+        ("R", wire.int32(0)),
+        ("R", wire.int32(10) + wire.cstring("SCRAM-SHA-256") + wire.cstring("SCRAM-SHA-256-PLUS") + Bytes([0])),
+        ("R", wire.int32(11) + "r=abc,s=c2FsdA==,i=4096".bytes()),
+        ("R", wire.int32(12) + "v=abc".bytes()),
+        ("R", wire.int32(5) + Bytes([1, 2, 3, 4])),
+        ("S", wire.cstring("server_version") + wire.cstring("17.2")),
+        ("K", wire.int32(42) + wire.int32(7)),
+        ("Z", "T".bytes()),
+        ("T", columns),
+        ("t", wire.int16(2) + wire.int32(23) + wire.int32(25)),
+        ("D", wire.int16(2) + wire.int32(1) + "7".bytes() + wire.int32(-1)),
+        ("C", wire.cstring("INSERT 0 3")),
+        ("E", err),
+        ("N", err),
+        ("A", wire.int32(7) + wire.cstring("orders") + wire.cstring("paid")),
+        ("d", `1\t2\n`.bytes()),
+        ("1", Bytes([])), ("2", Bytes([])), ("3", Bytes([])), ("n", Bytes([])), ("I", Bytes([])),
+        ("G", Bytes([0]) + wire.int16(0)), ("H", Bytes([0]) + wire.int16(0)), ("c", Bytes([])),
+    ]
+}
+
+test "every message kind, whole, is read" {
+    for (kind, body) in bodies() {
+        const got = next(msg(kind, body)) catch e => panic(`{kind}: {e}`)
+        assert (kind, got != none) == (kind, true)
+    }
+}
+
+test "every message kind, its body cut at every byte, is refused or read, never a crash" {
+    for (kind, body) in bodies() {
+        for k in 0..body.len() {
+            // The length says the shorter body, so the reader sees a whole message.
+            const _ = next(msg(kind, body[:k])) catch _ => none
+        }
+    }
+}
+
+test "every message kind with bytes after its body is refused or read, never a crash" {
+    for (kind, body) in bodies() {
+        for extra in [Bytes([0]), Bytes([255, 255, 255, 255]), wire.int32(-1)] {
+            const _ = next(msg(kind, body + extra)) catch _ => none
+        }
+    }
+}
+
+test "a message length below 4 is refused" {
+    for length in [-1, 0, 1, 2, 3, -2_147_483_648] {
+        const bad = "Z".bytes() + wire.int32(length) + "I".bytes()
+        let refused = false
+        const _ = next(bad) catch _ => {
+            refused = true
+            none
+        }
+        assert (length, refused) == (length, true)
+    }
+}
+
+test "a data row whose values claim more bytes than it has is refused" {
+    const cases = [
+        wire.int16(1) + wire.int32(10) + "abc".bytes(),
+        wire.int16(3) + wire.int32(1) + "a".bytes(),
+        wire.int16(1) + wire.int32(2_147_483_647),
+        wire.int16(65_535),
+    ]
+    for body in cases {
+        const got = read_all(msg("D", body)) catch _ => []
+        assert (body, got.is_empty()) == (body, true)
+    }
+}
+
+test "bytes no server would send never crash the reader" {
+    // A fixed sequence (a linear congruential generator), so a failure repeats.
+    let seed = 12_345
+    for round in 0..300 {
+        let raw: [UInt8] = []
+        const size = round % 40
+        for _ in 0..size {
+            seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
+            raw.push(UInt8(seed % 256))
+        }
+        const kinds = "RSKZTtDCENAd123nIGHcW"
+        const kind = kinds[round % kinds.len():round % kinds.len() + 1]
+        const _ = next(msg(kind, Bytes(raw))) catch _ => none
+        const _f = frames(kind.bytes() + Bytes(raw), 1) catch _ => Frames(messages: [], readies: 0, rest: Bytes([]), wanted: 0)
+    }
+}

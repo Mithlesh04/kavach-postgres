@@ -1,0 +1,256 @@
+// A query checked against the program's schema file (`db/schema.sql`,
+// read by the `sql` tag with `schema?`): tables it names that the file
+// doesn't create, and columns of an `insert` or `update` that their table
+// doesn't have. Pure. With no file, or one that creates no table, nothing
+// is checked here.
+
+use lex
+use lex.{Token, TokenKind}
+use sql.fit
+
+/// The tables `schema` creates, by name, each with its columns. A view's
+/// columns aren't known, so its list is empty and its columns aren't
+/// checked.
+pub(out) fn tables(schema: String) -> {String: [String]}
+    example tables("create table orders (id bigint, Item text, primary key (id))") == {"orders": ["id", "item"]}
+    example tables(`create table if not exists app."Users" ("Name" text)`) == {"Users": ["Name"]}
+    example tables("create view open_orders as select 1") == {"open_orders": []}
+    example tables("alter table orders add column note text") == {"orders": ["note"]}
+    example tables("") == {:}
+{
+    const ts = lex.significant(lex.lex(schema).tokens)
+    let out: {String: [String]} = {:}
+    let i = 0
+    while i < ts.len() {
+        const w = ts[i].text.lower()
+        if w == "create" or w == "alter" {
+            let j = i + 1
+            while j < ts.len() and ["temp", "temporary", "unlogged", "or", "replace", "materialized", "recursive"].contains(ts[j].text.lower()) {
+                j += 1
+            }
+            const kind = if j < ts.len() { ts[j].text.lower() } else { "" }
+            if kind == "table" or kind == "view" {
+                j = skip_words(ts, j + 1, ["if", "not", "exists", "only"])
+                const named = qualified_name(ts, j)
+                if let n = named {
+                    const known = out.get(n.name) ?? []
+                    if w == "alter" {
+                        out[n.name] = known + added_columns(ts, n.next)
+                    } else if kind == "view" {
+                        out[n.name] = known
+                    } else {
+                        out[n.name] = known + defined_columns(ts, n.next)
+                    }
+                    i = n.next
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// A name read from the tokens, and where the tokens go on after it.
+type Named {
+    name: String
+    next: Int
+}
+
+/// A name as PostgreSQL folds it: lower case, unless quoted.
+fn folded(t: Token) -> String
+    example folded(Token(kind: TokenKind.Name, at: 0, text: "Orders")) == "orders"
+    example folded(Token(kind: TokenKind.QuotedName, at: 0, text: `"Or""ders"`)) == `Or"ders`
+{
+    if t.kind == TokenKind.QuotedName {
+        return t.text[1:#1].replace(`""`, `"`)
+    }
+    t.text.lower()
+}
+
+fn is_name(t: Token) -> Bool {
+    t.kind == TokenKind.Name or t.kind == TokenKind.QuotedName or t.kind == TokenKind.Keyword
+}
+
+fn skip_words(ts: [Token], from: Int, words: [String]) -> Int
+    require from >= 0
+{
+    let j = from
+    while j < ts.len() and words.contains(ts[j].text.lower()) {
+        j += 1
+    }
+    j
+}
+
+/// `name` or `schema.name` at `at`: its last part.
+fn qualified_name(ts: [Token], at: Int) -> Named?
+    require at >= 0
+{
+    if at >= ts.len() or not is_name(ts[at]) {
+        return none
+    }
+    let j = at
+    while j + 2 < ts.len() and ts[j + 1].text == "." and is_name(ts[j + 2]) {
+        j += 2
+    }
+    Named(name: folded(ts[j]), next: j + 1)
+}
+
+/// The columns of `create table name ( … )`, starting at the `(`: the
+/// first name of each part at the top level that isn't a constraint.
+fn defined_columns(ts: [Token], at: Int) -> [String]
+    require at >= 0
+{
+    if at >= ts.len() or ts[at].text != "(" {
+        return []
+    }
+    const constraints = ["constraint", "primary", "unique", "check", "foreign", "exclude", "like"]
+    let out: [String] = []
+    let depth = 0
+    let start = true
+    for t in ts[at:] {
+        if t.kind == TokenKind.Punct and t.text == "(" {
+            depth += 1
+            if depth == 1 {
+                continue
+            }
+        } else if t.kind == TokenKind.Punct and t.text == ")" {
+            depth -= 1
+            if depth == 0 {
+                break
+            }
+        } else if depth == 1 and t.text == "," {
+            start = true
+            continue
+        }
+        if start and depth == 1 {
+            start = false
+            if is_name(t) and not constraints.contains(t.text.lower()) {
+                out.push(folded(t))
+            }
+        }
+    }
+    out
+}
+
+/// The columns of `alter table name add [column] [if not exists] c …`.
+fn added_columns(ts: [Token], at: Int) -> [String]
+    require at >= 0
+{
+    let out: [String] = []
+    let i = at
+    while i < ts.len() and ts[i].text != ";" {
+        if ts[i].text.lower() == "add" {
+            const j = skip_words(ts, i + 1, ["column", "if", "not", "exists"])
+            if j < ts.len() and is_name(ts[j]) and not ["constraint", "primary", "unique", "check", "foreign", "exclude"].contains(ts[j].text.lower()) {
+                out.push(folded(ts[j]))
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Every table `sql` names that `schema` doesn't create, and every column
+/// an `insert` or `update` names that its table doesn't have. Names a
+/// `with` makes, functions in `from`, and the system's own schemas are
+/// left alone.
+pub(out) fn check(sql: String, schema: String) -> [LiteralProblem]
+    example check("select id from orders", "create table orders (id int)") == []
+    example check("select id from ordrs", "create table orders (id int)")[0].hint == `did you mean "orders"?`
+    example check("insert into orders (id, colour) values ($1, $2)", "create table orders (id int)").len() == 1
+    example check("select id from ordrs", "") == []
+{
+    const known = tables(schema)
+    if known.is_empty() {
+        return []
+    }
+    const ts = lex.significant(lex.lex(sql).tokens)
+    let made: [String] = []
+    for (i, t) in ts.enumerate() {
+        if i + 1 < ts.len() and is_name(t) and ts[i + 1].text.lower() == "as" and i > 0 and (ts[i - 1].text.lower() == "with" or ts[i - 1].text == "," or ts[i - 1].text.lower() == "recursive") {
+            made.push(folded(t))
+        }
+    }
+    // Where each bracket that is open at each token starts: a `from`
+    // inside `extract(… from …)` names no table, one in a subquery does.
+    let open: [Int] = []
+    let inside: [Int?] = []
+    for (i, t) in ts.enumerate() {
+        inside.push(if open.is_empty() { none } else { open[open.len() - 1] })
+        if t.text == "(" {
+            open.push(i)
+        } else if t.text == ")" and not open.is_empty() {
+            open = open[:#1]
+        }
+    }
+    let out: [LiteralProblem] = []
+    for (i, t) in ts.enumerate() {
+        const w = t.text.lower()
+        const table_command = w == "table" and (i == 0 or ts[i - 1].text == "(" or ts[i - 1].text == ";")
+        if t.kind != TokenKind.Keyword or not (["from", "join", "into", "update"].contains(w) or table_command) {
+            continue
+        }
+        if let p = inside[i] {
+            if p + 1 >= ts.len() or not ["select", "with", "delete", "update", "insert", "table", "values"].contains(ts[p + 1].text.lower()) {
+                continue
+            }
+        }
+        const j = skip_words(ts, i + 1, ["only", "lateral"])
+        const named = qualified_name(ts, j) ?? continue
+        const system = j + 1 < ts.len() and ts[j + 1].text == "." and ["pg_catalog", "information_schema"].contains(ts[j].text.lower())
+        const is_function = w != "into" and named.next < ts.len() and ts[named.next].text == "("
+        const stream = ["stdin", "stdout"].contains(named.name)
+        if system or is_function or stream or made.contains(named.name) or ts[j].kind == TokenKind.Keyword {
+            continue
+        }
+        const columns = known.get(named.name) ?? {
+            const near = fit.closest(named.name, known.keys())
+            out.push(LiteralProblem(at: ts[j].at, length: ts[named.next - 1].at + ts[named.next - 1].text.len() - ts[j].at, message: `no table "{named.name}" in db/schema.sql`, hint: if let n = near { `did you mean "{n}"?` } else { "create it in db/schema.sql, or check its name" }))
+            continue
+        }
+        if not columns.is_empty() {
+            out = out + unknown_columns(ts, named.next, w, named.name, columns)
+        }
+    }
+    out
+}
+
+/// The columns named by `insert into t (a, b)` or `update t set a = …`
+/// that `t` doesn't have.
+fn unknown_columns(ts: [Token], at: Int, command: String, table: String, columns: [String]) -> [LiteralProblem] {
+    let names: [Token] = []
+    if command == "into" and at < ts.len() and ts[at].text == "(" {
+        let k = at + 1
+        while k < ts.len() and ts[k].text != ")" {
+            if is_name(ts[k]) {
+                names.push(ts[k])
+            }
+            k += 1
+        }
+    } else if command == "update" {
+        let k = skip_words(ts, at, ["as"])
+        if k < ts.len() and is_name(ts[k]) and ts[k].text.lower() != "set" {
+            k += 1
+        }
+        if k < ts.len() and ts[k].text.lower() == "set" {
+            let depth = 0
+            k += 1
+            while k < ts.len() and not (depth == 0 and ["where", "from", "returning"].contains(ts[k].text.lower())) {
+                const t = ts[k]
+                if t.text == "(" {
+                    depth += 1
+                } else if t.text == ")" {
+                    depth -= 1
+                } else if depth == 0 and is_name(t) and k + 1 < ts.len() and ts[k + 1].text == "=" {
+                    names.push(t)
+                }
+                k += 1
+            }
+        }
+    }
+    names.filter(n => not columns.contains(folded(n))).map(n => {
+        const near = fit.closest(folded(n), columns)
+        LiteralProblem(at: n.at, length: n.text.len(), message: `no column "{folded(n)}" in table "{table}" of db/schema.sql`, hint: if let c = near { `did you mean "{c}"?` } else { "add it in db/schema.sql, or check its name" })
+    })
+}

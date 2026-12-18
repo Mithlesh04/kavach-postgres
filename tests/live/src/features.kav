@@ -1,0 +1,175 @@
+// Migrations, arrays into lists, a pool's health check, a pooled
+// connection's lifetime, and a password SASLprep changes.
+
+use pg
+use pg.{sql, script}
+use pg.{Settings, PgError, Client}
+use pg.migrations.{Migration}
+use std.json
+use std.time
+use story
+
+type One {
+    n: Int
+}
+
+type Tags {
+    ids: [Int]
+    words: [[String?]]
+}
+
+fn settings(secret password: String, lifetime: Duration) -> Settings {
+    Settings(address: "127.0.0.1:55432", user: "kv", password: password, database: "kv", tls: false, lifetime: lifetime)
+}
+
+fn first() -> [Migration] {
+    [
+        Migration(version: 1, name: "notes", sql: script"create table notes (id bigserial primary key, body text not null); insert into notes (body) values ('one')"),
+        Migration(version: 2, name: "notes by body", sql: script"create index concurrently notes_body on notes (body)", transaction: false),
+    ]
+}
+
+/// Applied once each, in order; a broken one keeps nothing; a changed one
+/// is refused; two programs at once apply each migration once.
+fn migrations(db: Client, secret password: String) ! PgError uses Net, Console {
+    try db.script(script"drop table if exists notes; drop table if exists kavach_migrations")
+    assert (try pg.migrate(db, first())) == 2
+    assert (try pg.migrate(db, first())) == 0
+    const broken = [first(), [Migration(version: 3, name: "broken", sql: script"alter table notes add column tag text; select nope from notes")]].flat_map(m => m)
+    const n = pg.migrate(db, broken) catch e => {
+        const text = pg.explain(e)
+        print(text)
+        assert text.contains("migration 3") and text.contains("^^^^")
+        -1
+    }
+    assert n == -1
+    story.refused(db, sql"select tag from notes", [], "42703")
+    const changed = [Migration(version: 1, name: "notes", sql: script"create table notes (id int)"), first()[1]]
+    const m = pg.migrate(db, changed) catch e => {
+        print(pg.explain(e))
+        assert pg.explain(e).contains("changed after it was applied")
+        -1
+    }
+    assert m == -1
+    try db.script(script"drop table notes; drop table kavach_migrations")
+    let tasks: [Task<Int>] = []
+    for _ in 0..2 {
+        tasks.push(spawn migrate_alone(password))
+    }
+    let total = 0
+    for t in tasks {
+        total += t.wait() catch e => panic(`{e}`)
+    }
+    assert total == 2
+    try db.script(script"drop table notes; drop table kavach_migrations")
+}
+
+fn migrate_alone(secret password: String) -> Int ! PgError uses Net {
+    const db = try pg.connect(settings(password, 30.minutes))
+    const n = try pg.migrate(db, first())
+    db.close()
+    n
+}
+
+/// Arrays come back as lists, nested ones too, NULL elements as none.
+fn arrays(db: Client) ! PgError uses Net {
+    const rows = try db.query<Tags>(
+        sql`
+            select array[1, 2, 3] as ids, array[array['a b', null], array['c,d', '"q"']] as words
+            `,
+        [],
+    )
+    assert rows[0].ids == [1, 2, 3]
+    assert rows[0].words == [["a b", none], ["c,d", `"q"`]]
+}
+
+/// A pool answers `ping`, and replaces a connection past its lifetime.
+fn pool(secret password: String) ! PgError uses Net, Clock {
+    const p = try pg.pool(settings(password, 1.seconds), size: 1)
+    try p.ping()
+    assert (try p.migrate([Migration(version: 1, name: "pool", sql: script"create table pool_t (a int)")])) == 1
+    assert (try p.migrate([Migration(version: 1, name: "pool", sql: script"create table pool_t (a int)")])) == 0
+    const d = try p.take()
+    try d.script(script"drop table pool_t; drop table kavach_migrations")
+    p.give(d)
+    const a = try p.take()
+    const first_pid = (try a.query<One>(sql"select pg_backend_pid() as n", []))[0].n
+    p.give(a)
+    time.sleep(1_500.ms)
+    try p.ping()
+    const b = try p.take()
+    const second_pid = (try b.query<One>(sql"select pg_backend_pid() as n", []))[0].n
+    p.give(b)
+    assert first_pid != second_pid
+}
+
+/// NOTIFY reaches a listening connection, while it waits or during
+/// another query, on a channel whose name needs quoting.
+fn notifications(secret password: String) ! PgError uses Net {
+    const a = try pg.connect(settings(password, 30.minutes))
+    const b = try pg.connect(settings(password, 30.minutes))
+    try a.listen("kv events")
+    assert (try a.wait(200.ms)).is_empty()
+    try b.notify("kv events", "hello")
+    const got = try a.wait(3.seconds)
+    assert got.len() == 1 and got[0].payload == "hello" and got[0].channel == "kv events"
+    try b.notify("kv events", "second")
+    time_passes(b)
+    const _ = try a.query<One>(sql"select 1 as n", [])
+    const later = try a.wait(3.seconds)
+    assert later.len() == 1 and later[0].payload == "second"
+    a.close()
+    b.close()
+}
+
+/// A round trip on `db`, so a notification it sent has been delivered.
+fn time_passes(db: Client) uses Net {
+    const _ = db.exec(sql"select pg_sleep(0.2)") catch _ => 0
+}
+
+type Copied {
+    id: Int
+    note: String?
+}
+
+/// COPY loads rows whole: tabs, new lines, backslashes and NULLs too. A
+/// COPY into a missing table fails, and the connection goes on.
+fn copying(db: Client) ! PgError uses Net, Console {
+    try db.script(script"create temp table copied (id int, note text)")
+    const rows = [[json.of(1), json.of(`a\tb`)], [json.of(2), json.of(none)], [json.of(3), json.of(`line\nbreak \\ slash`)]]
+    assert (try db.copy_in("copied", ["id", "note"], rows)) == 3
+    const back = try db.query<Copied>(sql"select id, note from copied order by id", [])
+    assert back == [Copied(id: 1, note: `a\tb`), Copied(id: 2, note: none), Copied(id: 3, note: `line\nbreak \\ slash`)]
+    const n = db.copy_in("missing", ["id"], [[json.of(1)]]) catch e => {
+        print(pg.explain(e))
+        -1
+    }
+    assert n == -1
+    assert (try db.query<One>(sql"select 1 as n", [])).len() == 1
+}
+
+/// A password SASLprep changes (full-width letters, a no-break space):
+/// the server stored it prepared, so it signs in as typed and as the
+/// plain text it means, and a different one is refused.
+fn prepared_password(db: Client) ! PgError uses Net, Console {
+    const typed = `\u{FF50}\u{FF41}\u{FF53}\u{FF53}\u{A0}word`
+    const _ = try db.exec(sql"drop role if exists kv_sasl")
+    const _ = try db.exec(pg.dynamic(`create role kv_sasl login password '{typed}'`))
+    for password in [typed, "pass word"] {
+        const other = try pg.connect(Settings(address: "127.0.0.1:55432", user: "kv_sasl", password: password, database: "kv", tls: false))
+        other.close()
+    }
+    story.connect_refused(Settings(address: "127.0.0.1:55432", user: "kv_sasl", password: "password", database: "kv", tls: false), "28P01")
+    const _ = try db.exec(sql"drop role kv_sasl")
+    print("SASLprep: a full-width password with a no-break space signs in as typed and as plain text")
+}
+
+pub fn run(secret password: String, db: Client) ! PgError uses Net, Console, Clock {
+    try migrations(db, password)
+    try arrays(db)
+    try notifications(password)
+    try copying(db)
+    try pool(password)
+    try prepared_password(db)
+    print("features: all good")
+}

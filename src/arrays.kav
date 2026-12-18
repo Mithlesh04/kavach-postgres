@@ -1,0 +1,135 @@
+// PostgreSQL arrays in their text form (`{1,NULL,3}`, `{{"a b",c},{d,e}}`)
+// as JSON arrays, so a record's `[Int]` or `[[String]]` field can read
+// them. Pure. Elements are read by the array's element type.
+
+use std.json
+
+/// The element type of an array type, by OID; `none` for a type that isn't
+/// a known array.
+pub(out) fn element(oid: Int) -> Int?
+    example element(1007) == 23
+    example element(1009) == 25
+    example element(23) == none
+    example element(1187) == 1186
+    example element(143) == 142
+{
+    if oid < 143 or oid > 3807 {
+        return none
+    }
+    match oid {
+        1000 => 16,
+        1005 => 21,
+        1007 => 23,
+        1016 => 20,
+        1021 => 700,
+        1022 => 701,
+        1231 => 1700,
+        1009 => 25,
+        1015 => 1043,
+        1014 => 1042,
+        2951 => 2950,
+        199 => 114,
+        3807 => 3802,
+        1182 => 1082,
+        1115 => 1114,
+        1185 => 1184,
+        1028 => 26,
+        1001 => 17,
+        1183 => 1083,
+        1270 => 1266,
+        1187 => 1186,
+        1003 => 19,
+        1002 => 18,
+        1041 => 869,
+        651 => 650,
+        1040 => 829,
+        775 => 774,
+        791 => 790,
+        1561 => 1560,
+        1563 => 1562,
+        143 => 142,
+        3643 => 3614,
+        _ => none,
+    }
+}
+
+/// Where one parse step got to: the value read and the index after it.
+type Got {
+    value: Json
+    next: Int
+}
+
+/// The array `text` holds, each element read by `read_element`; `none`
+/// when `text` isn't an array's text form.
+pub(out) fn parse(text: String, read_element: fn(String?) -> Json) -> Json?
+    example parse("{1,NULL,3}", t => json.of(t)) == json.of([json.of("1"), json.of(none), json.of("3")])
+    example parse("{}", t => json.of(t)) == json.of([])
+    example parse("[0:1]={a,b}", t => json.of(t)) == json.of([json.of("a"), json.of("b")])
+    example parse("nope", t => json.of(t)) == none
+{
+    const cs = text.chars()
+    let start = 0
+    if not cs.is_empty() and cs[0] == '[' {
+        const eq = text.index_of("=") ?? return none
+        start = eq + 1
+    }
+    if start >= cs.len() or cs[start] != '{' {
+        return none
+    }
+    const got = level(cs, start, read_element) ?? return none
+    if got.next != cs.len() {
+        return none
+    }
+    got.value
+}
+
+/// One `{…}` level starting at `at`.
+fn level(cs: [Char], at: Int, read_element: fn(String?) -> Json) -> Got?
+    require at >= 0 and at < cs.len()
+{
+    let items: [Json] = []
+    let i = at + 1
+    if i < cs.len() and cs[i] == '}' {
+        return Got(value: json.of(items), next: i + 1)
+    }
+    while i < cs.len() {
+        if cs[i] == '{' {
+            const inner = level(cs, i, read_element) ?? return none
+            items.push(inner.value)
+            i = inner.next
+        } else if cs[i] == '"' {
+            let text = ""
+            i += 1
+            while i < cs.len() and cs[i] != '"' {
+                if cs[i] == '\\' and i + 1 < cs.len() {
+                    i += 1
+                }
+                text += `{cs[i]}`
+                i += 1
+            }
+            if i >= cs.len() {
+                return none
+            }
+            items.push(read_element(text))
+            i += 1
+        } else {
+            let text = ""
+            while i < cs.len() and cs[i] != ',' and cs[i] != '}' {
+                text += `{cs[i]}`
+                i += 1
+            }
+            items.push(read_element(if text.trim().upper() == "NULL" { none } else { text.trim() }))
+        }
+        if i >= cs.len() {
+            return none
+        }
+        if cs[i] == '}' {
+            return Got(value: json.of(items), next: i + 1)
+        }
+        if cs[i] != ',' {
+            return none
+        }
+        i += 1
+    }
+    none
+}

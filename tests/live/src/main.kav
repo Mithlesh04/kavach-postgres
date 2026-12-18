@@ -1,0 +1,52 @@
+// Runs pg against a live PostgreSQL: see README.md. Prints each check and
+// panics at the first one that fails.
+
+use pg
+use pg.{sql, script}
+use pg.{Settings}
+use story
+use safety
+use speed
+use types
+use tls
+use features
+use batches
+use bouncer
+use cuts
+use matrix
+use outdated
+use zones
+use combos
+use sockets
+
+fn main() uses Net, Env, Console, Clock, Fs {
+    const password = env("PG_TEST_PASSWORD") catch _ => panic("set PG_TEST_PASSWORD (see README.md)")
+    const address = "127.0.0.1:55432"
+    const db = pg.connect(Settings(address: address, user: "kv", password: password, database: "kv", tls: false)) catch e => panic(pg.explain(e))
+    story.story(db) catch e => panic(pg.explain(e))
+
+    const p = pg.pool(Settings(address: address, user: "kv", password: password, database: "kv", tls: false), size: 3) catch e => panic(pg.explain(e))
+    story.pooled(p) catch e => panic(pg.explain(e))
+
+    // Wrong database, wrong password: plain errors with advice.
+    story.connect_refused(Settings(address: address, user: "kv", password: password, database: "kv_missing", tls: false), "3D000")
+    story.connect_refused(Settings(address: address, user: "kv", password: "wrong", database: "kv", tls: false), "28P01")
+
+    types.run(db) catch e => panic(pg.explain(e))
+    matrix.run(db) catch e => panic(pg.explain(e))
+    outdated.run(db) catch e => panic(pg.explain(e))
+    zones.run(password) catch e => panic(pg.explain(e))
+    combos.run(password) catch e => panic(pg.explain(e))
+    sockets.run(password) catch e => panic(pg.explain(e))
+    sockets.maybe(password)
+    safety.run(password, db) catch e => panic(pg.explain(e))
+    features.run(password, db) catch e => panic(pg.explain(e))
+    batches.run(password, db) catch e => panic(pg.explain(e))
+    tls.forged(password) catch e => panic(`{e}`)
+    tls.maybe(password)
+    bouncer.maybe(password)
+    cuts.maybe(password)
+    speed.run(password, db, p) catch e => panic(pg.explain(e))
+    db.close()
+    print("live: all good")
+}

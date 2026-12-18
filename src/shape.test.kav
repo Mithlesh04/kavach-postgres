@@ -1,0 +1,155 @@
+// What kind of JSON each column type gives, its name in messages, and
+// which parameter values fit which parameter types: every kind of value
+// against every kind of type.
+
+use std.time
+use std.uuid
+
+test "every column type's JSON kind" {
+    const cases: [(Int, String)] = [
+        (16, "boolean"), (20, "integer"), (21, "integer"), (23, "integer"), (26, "integer"),
+        (700, "number"), (701, "number"), (1700, "number"),
+        (114, "any"), (3802, "any"),
+        (17, "bytes"),
+        (25, "string"), (1043, "string"), (1042, "string"), (19, "string"), (18, "string"),
+        (1082, "string"), (1083, "string"), (1266, "string"), (1114, "string"), (1184, "string"), (1186, "string"),
+        (2950, "string"), (869, "string"), (650, "string"), (829, "string"), (790, "string"), (1560, "string"),
+        (99_999, "string"),
+        (1000, "array"), (1001, "array"), (1007, "array"), (1009, "array"), (1187, "array"), (2951, "array"), (3807, "array"),
+    ]
+    for (oid, kind) in cases {
+        assert (oid, json_kind(oid)) == (oid, kind)
+    }
+}
+
+test "every column type's name in messages" {
+    const cases: [(Int, String)] = [
+        (16, "boolean"), (17, "bytea"), (20, "bigint"), (21, "smallint"), (23, "integer"), (25, "text"),
+        (26, "oid"), (114, "json"), (700, "real"), (701, "double precision"), (1042, "char"),
+        (1043, "varchar"), (1082, "date"), (1083, "time"), (1114, "timestamp"), (1184, "timestamptz"),
+        (1186, "interval"), (1700, "numeric"), (2950, "uuid"), (3802, "jsonb"),
+        (1007, "integer[]"), (1009, "text[]"), (1187, "interval[]"), (2951, "uuid[]"), (1001, "bytea[]"),
+        (99_999, "type 99999"), (0, "type 0"),
+    ]
+    for (oid, name) in cases {
+        assert (oid, type_name(oid)) == (oid, name)
+    }
+}
+
+test "every kind of value against every kind of parameter type" {
+    const values: [(String, Json)] = [
+        ("int", json.of(12)),
+        ("negative int", json.of(-3)),
+        ("float", json.of(1.5)),
+        ("int text", json.of("12")),
+        ("decimal text", json.of("12.50")),
+        ("word", json.of("pen")),
+        ("empty text", json.of("")),
+        ("true", json.of(true)),
+        ("bool text", json.of("yes")),
+        ("null", json.of(none)),
+        ("list", json.of([1, 2])),
+        ("object", json.of({"a": json.of(1)})),
+        ("base64", json.of("aGk=")),
+    ]
+    // For each parameter type: the names of the values that fit it.
+    const types: [(Int, [String])] = [
+        (23, ["int", "negative int", "int text", "null"]),
+        (20, ["int", "negative int", "int text", "null"]),
+        (701, ["int", "negative int", "float", "int text", "decimal text", "null"]),
+        (1700, ["int", "negative int", "float", "int text", "decimal text", "null"]),
+        (16, ["true", "bool text", "null"]),
+        (25, ["int", "negative int", "float", "int text", "decimal text", "word", "empty text", "true", "bool text", "null", "base64"]),
+        (17, ["int text", "decimal text", "word", "empty text", "bool text", "null", "base64"]),
+        (3802, ["int", "negative int", "float", "int text", "decimal text", "word", "empty text", "true", "bool text", "null", "list", "object", "base64"]),
+        (1007, ["int", "negative int", "float", "int text", "decimal text", "word", "empty text", "true", "bool text", "null", "list", "object", "base64"]),
+    ]
+    for (oid, fitting) in types {
+        for (name, v) in values {
+            const fits = check_params("select $1", [oid], [v]).is_empty()
+            assert (oid, name, fits) == (oid, name, fitting.contains(name))
+        }
+    }
+}
+
+test "the text a boolean parameter takes, in any case and with spaces" {
+    for text in ["true", "FALSE", "t", "F", "yes", "No", "y", "n", "on", "OFF", "1", "0", " true "] {
+        assert (text, check_params("select $1", [16], [json.of(text)])) == (text, [])
+    }
+    for text in ["", "maybe", "2", "tru"] {
+        assert (text, check_params("select $1", [16], [json.of(text)]).len()) == (text, 1)
+    }
+}
+
+test "the special numbers a float or numeric parameter takes" {
+    for oid in [700, 701, 1700] {
+        for text in ["NaN", "Infinity", "-Infinity"] {
+            assert (oid, text, check_params("select $1", [oid], [json.of(text)])) == (oid, text, [])
+        }
+    }
+}
+
+test "too few or too many values: the count, and where the first missing one is" {
+    const cases: [(String, Int, Int, String, Int)] = [
+        // SQL, parameter count, values given, words of the message, where it points
+        ("select $1", 1, 0, "takes 1 value, but 0 were given", 7),
+        ("select $1, $2", 2, 1, "takes 2 values, but 1 was given", 11),
+        ("select 1", 0, 1, "takes 0 values, but 1 was given", 0),
+        ("select $1", 1, 3, "takes 1 value, but 3 were given", 0),
+    ]
+    for (sql, count, given, words, at) in cases {
+        const types: [Int] = (0..count).map(_ => 23)
+        const params: [Json] = (0..given).map(_ => json.of(1))
+        const found = check_params(sql, types, params)
+        assert (sql, found.len()) == (sql, 1)
+        assert (sql, found[0].message.contains(words), found[0].at) == (sql, true, at)
+    }
+}
+
+test "a value that doesn't fit is named by its parameter, never shown" {
+    const found = check_params("select $1, $2, $3", [23, 16, 23], [json.of(1), json.of("secret-word"), json.of("x")])
+    assert found.len() == 2
+    assert found[0].at == 11 and found[0].message.starts_with("$2 is boolean")
+    assert found[1].at == 15 and found[1].message.starts_with("$3 is integer")
+    for p in found {
+        assert not p.message.contains("secret-word") and not p.hint.contains("secret-word")
+    }
+}
+
+type Forms {
+    id: uuid.Uuid
+    day: time.Date
+    moment: time.DateTime
+    every: time.Period
+}
+
+test "a uuid, date, timestamp or interval field takes only its own column types" {
+    // The column types of id, day, moment and every, and how many errors.
+    const cases: [([Int], Int)] = [
+        ([2950, 1082, 1184, 1186], 0),
+        ([2950, 1082, 1114, 1186], 0),
+        ([25, 1082, 1184, 1186], 1),
+        ([1043, 1082, 1184, 1186], 1),
+        ([2950, 1184, 1184, 1186], 1),
+        ([2950, 1082, 1082, 1186], 1),
+        ([2950, 1082, 1184, 25], 1),
+        ([25, 25, 25, 25], 4),
+        ([20, 1082, 1184, 1186], 1),
+    ]
+    const names = ["id", "day", "moment", "every"]
+    for (oids, want) in cases {
+        let columns: [Column] = []
+        for (i, n) in names.enumerate() {
+            columns.push(Column(name: n, type_oid: oids[i]))
+        }
+        const errors = compare("select id, day, moment, every from t", columns, json.schema<Forms>(), {:}).filter(p => not p.warning)
+        assert (oids, errors.len()) == (oids, want)
+    }
+}
+
+test "the form of each type's text" {
+    const cases: [(Int, String)] = [(2950, "uuid"), (1082, "date"), (1114, "date-time"), (1184, "date-time"), (1186, "duration"), (25, ""), (1083, ""), (2951, ""), (869, "")]
+    for (oid, want) in cases {
+        assert (oid, text_format(oid)) == (oid, want)
+    }
+}

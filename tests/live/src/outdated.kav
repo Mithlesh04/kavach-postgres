@@ -1,0 +1,76 @@
+// Prepared queries whose table changed a column's type after they were
+// prepared: each is prepared again on its own, and the caller sees only
+// the answer. Values that are simply wrong are still refused.
+
+use std.json
+use pg
+use pg.{sql, Client, PgError, Step}
+use story
+
+type Total {
+    n: Int
+}
+
+fn total(db: Client) -> Int ! PgError uses Net {
+    (try db.query<Total>(sql"select count(*)::int as n from retyped"))[0].n
+}
+
+/// The table again, its column `v` of type `name`, empty.
+fn retype(db: Client, name: String) ! PgError uses Net {
+    const _ = try db.exec(sql"drop table if exists retyped")
+    const _ = try db.exec(pg.dynamic(`create temp table retyped (v {name})`))
+}
+
+pub fn run(db: Client) ! PgError uses Net, Console {
+    const insert = sql"insert into retyped (v) values ($1)"
+    const find = sql"select v::text as t from retyped where v = $1"
+    const values: {String: Json} = {
+        "bool": json.of(true),
+        "int4": json.of(7),
+        "text": json.of("muffin"),
+        "date": json.of("2024-02-29"),
+        "uuid": json.of("0190163d-8694-739b-aea5-966c26f8ad91"),
+    }
+    // Every change from one type to another: an insert and a comparison.
+    let changes = 0
+    for (from, old) in values {
+        for (to, new) in values {
+            try retype(db, from)
+            assert (from, to, try db.exec(insert, [old])) == (from, to, 1)
+            assert (from, to, (try db.query<Json>(find, [old])).len()) == (from, to, 1)
+            try retype(db, to)
+            assert (from, to, try db.exec(insert, [new])) == (from, to, 1)
+            assert (from, to, (try db.query<Json>(find, [new])).len()) == (from, to, 1)
+            changes += 1
+        }
+    }
+    // Two outdated statements in one batch, which runs once.
+    try retype(db, "bool")
+    const _ = try db.batch([Step(sql: insert, params: [json.of(true)]), Step(sql: find, params: [json.of(true)])])
+    try retype(db, "int4")
+    const answers = try db.batch([Step(sql: insert, params: [json.of(7)]), Step(sql: find, params: [json.of(7)])])
+    assert answers[0].changed() == 1 and answers[1].rows.len() == 1
+    assert (try total(db)) == 1
+    // Inside a transaction: values that don't fit are found before anything
+    // is sent, so the statement is prepared again there too.
+    try retype(db, "bool")
+    const _ = try db.exec(insert, [json.of(true)])
+    const _ = try pg.transaction(db, tx => {
+        try retype(tx, "int4")
+        try tx.exec(insert, [json.of(7)])
+    })
+    assert (try total(db)) == 1
+    // A value that fits neither type is refused, and nothing is kept.
+    story.refused(db, insert, [json.of("muffin")], "integer")
+    assert (try total(db)) == 1
+    // What a `commit` among the steps kept is not done a second time.
+    try retype(db, "text")
+    const _ = try db.exec(insert, [json.of("soda")])
+    try retype(db, "int4")
+    const steps = [Step(sql: sql"begin"), Step(sql: sql"insert into retyped values (1)"), Step(sql: sql"commit"), Step(sql: insert, params: [json.of("5")])]
+    const failed = db.batch(steps) catch _ => []
+    assert failed.is_empty()
+    assert (try total(db)) == 1
+    const _ = try db.exec(sql"drop table retyped")
+    print(`outdated: {changes} changes of a column's type, batches, transactions, wrong values`)
+}

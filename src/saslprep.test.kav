@@ -1,0 +1,78 @@
+// SASLprep (RFC 4013) on every class of character RFC 3454 names, as
+// PostgreSQL's src/common/saslprep.c treats them: mapped to nothing, mapped
+// to a space, prohibited, unassigned, and right-to-left text.
+
+test "characters mapped to nothing (RFC 3454, table B.1) are dropped" {
+    for code in [0xAD, 0x34F, 0x1806, 0x180B, 0x180C, 0x180D, 0x200C, 0x200D, 0x2060, 0xFE00, 0xFE0F, 0xFEFF] {
+        const text = `a{Char(code)}b`
+        assert (code, prepare(text)) == (code, "ab")
+    }
+}
+
+test "spaces other than ASCII's (table C.1.2) become a space" {
+    for code in [0xA0, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200A, 0x200B, 0x202F, 0x205F, 0x3000] {
+        const text = `a{Char(code)}b`
+        assert (code, prepare(text)) == (code, "a b")
+    }
+}
+
+test "a password with a prohibited character is used as it is" {
+    // Controls (C.2.1, C.2.2), private use (C.3), non-characters (C.4),
+    // unsuited to plain text (C.6), to canonical form (C.7), direction marks
+    // (C.8), tags (C.9), each beside a non-ASCII letter so SASLprep runs.
+    for code in [0x7, 0x7F, 0x80, 0x9F, 0x6DD, 0x200E, 0x200F, 0x2028, 0xE000, 0xF8FF, 0xFDD0, 0xFFFE, 0xFFF9, 0xFFFD, 0x2FF0, 0xE0001, 0xE0020, 0xF0000, 0x10FFFD] {
+        const text = `ü{Char(code)}`
+        assert (code, prepare(text)) == (code, text)
+    }
+}
+
+test "a password with a character Unicode 3.2 left unassigned is used as it is" {
+    for code in [0x221, 0x234, 0x1D200, 0x40000] {
+        const text = `ü{Char(code)}`
+        assert (code, prepare(text)) == (code, text)
+    }
+}
+
+test "ASCII passwords are never changed, controls and all" {
+    for text in ["", " ", "pencil", "p a s s", `tab\there`, `bell\u{7}`, `del\u{7F}`, "~!@#$%^&*()_+{}|:<>?"] {
+        assert (text, prepare(text)) == (text, text)
+    }
+}
+
+test "NFKC folds compatibility forms" {
+    const cases: [(String, String)] = [
+        (`\u{FB01}le`, "file"),
+        (`\u{2460}`, "1"),
+        (`\u{FF21}\u{FF22}`, "AB"),
+        (`\u{212B}`, `\u{C5}`),
+        (`e\u{301}`, `\u{E9}`),
+        (`\u{1E9B}\u{323}`, `\u{1E69}`),
+        (`\u{3392}`, "MHz"),
+    ]
+    for (text, want) in cases {
+        assert (text, prepare(text)) == (text, want)
+    }
+}
+
+test "right-to-left text must start and end right-to-left, with no left-to-right inside" {
+    const kept_whole: [(String, String)] = [
+        // Fine: all right-to-left, or right-to-left at both ends with neutrals inside.
+        (`\u{5D0}\u{5D1}`, `\u{5D0}\u{5D1}`),
+        (`\u{627}1\u{628}`, `\u{627}1\u{628}`),
+        (`\u{5D0} \u{5D1}`, `\u{5D0} \u{5D1}`),
+    ]
+    for (text, want) in kept_whole {
+        assert (text, prepare(text)) == (text, want)
+    }
+    // Refused, so used as it is: ending in a neutral, starting with one, or a
+    // left-to-right letter inside.
+    for text in [`\u{627}1`, `1\u{627}`, `\u{627}a\u{628}`, `\u{5D0}\u{FF42}\u{5D1}`] {
+        assert (text, prepare(text)) == (text, text)
+    }
+}
+
+test "a password that maps to nothing is used as it is" {
+    for text in [`\u{AD}`, `\u{200C}\u{FEFF}`, `\u{FE0F}`] {
+        assert (text, prepare(text)) == (text, text)
+    }
+}

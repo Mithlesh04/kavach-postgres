@@ -1,0 +1,22 @@
+// The exchange from RFC 7677, section 3: user "user", password "pencil".
+
+test "the RFC 7677 exchange gives the RFC's proof and server signature" {
+    const client_nonce = "rOprNGfwEbeRWgbNEkqO"
+    const first_bare = client_first_bare("user", client_nonce)
+    const server_text = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+    const server = read_server_first(server_text, client_nonce) catch e => panic(`{e}`)
+    const done = client_final("pencil", first_bare, server)
+    assert done.text == "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+    check_server_final("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=", done.server_signature) catch e => panic(`{e}`)
+}
+
+test "a server that doesn't know the password is caught" {
+    const server_text = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+    const server = read_server_first(server_text, "rOprNGfwEbeRWgbNEkqO") catch e => panic(`{e}`)
+    const done = client_final("pencil", client_first_bare("user", "rOprNGfwEbeRWgbNEkqO"), server)
+    let refused = false
+    check_server_final("v=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", done.server_signature) catch _ => {
+        refused = true
+    }
+    assert refused
+}

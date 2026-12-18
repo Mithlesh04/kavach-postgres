@@ -1,0 +1,95 @@
+// Sign-in stories: a real SCRAM exchange, and the ways a fake server or a
+// man in the middle might try to skip the server's proof.
+
+use std.base64
+
+fn nonce() -> String {
+    "rOprNGfwEbeRWgbNEkqO"
+}
+
+fn server_first() -> String {
+    `r={nonce()}srv%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096`
+}
+
+/// The server's proof for `password`, worked out the way a real server does.
+fn proof(secret password: String) -> Bytes {
+    const s = scram.read_server_first(server_first(), nonce()) catch e => panic(`{e}`)
+    const done = scram.client_final(password, scram.client_first_bare("", nonce()), s)
+    `v={base64.encode(done.server_signature)}`.bytes()
+}
+
+/// Runs `messages` through a sign-in; the error, or "ok" once ready.
+fn run(messages: [Backend], secret password: String) -> String {
+    let state = start(nonce())
+    for m in messages {
+        const s = step(state, m, password) catch e => return `{e}`
+        if s.done {
+            return "ok"
+        }
+        state = s.state
+    }
+    "not finished"
+}
+
+fn sasl() -> Backend {
+    Backend.AuthSasl(mechanisms: ["SCRAM-SHA-256"])
+}
+
+fn first() -> Backend {
+    Backend.SaslContinue(data: server_first().bytes())
+}
+
+test "a full exchange signs in" {
+    assert run([sasl(), first(), Backend.SaslFinal(data: proof("pencil")), Backend.AuthOk, Backend.KeyData(pid: 1, key: 2), Backend.Ready(status: "I")], "pencil") == "ok"
+}
+
+test "a server that skips its proof is refused" {
+    assert run([sasl(), first(), Backend.AuthOk, Backend.Ready(status: "I")], "pencil").contains("without a password")
+}
+
+test "signing in without a password: only where it is open, and only at the start" {
+    const signed_in = [Backend.AuthOk, Backend.KeyData(pid: 1, key: 2), Backend.Ready(status: "I")]
+    for (open, must_bind, ok) in [(true, false, true), (false, false, false), (true, true, false), (false, true, false)] {
+        let state = start(nonce(), must_bind: must_bind, open: open)
+        let refused = false
+        for m in signed_in {
+            const s = step(state, m, "") catch _ => {
+                refused = true
+                break
+            }
+            state = s.state
+        }
+        assert (open, must_bind, not refused) == (open, must_bind, ok)
+    }
+    // Halfway through SCRAM, the server's proof is still needed.
+    const asked = step(start(nonce(), open: true), sasl(), "") catch e => panic(`{e}`)
+    const skipped = step(asked.state, Backend.AuthOk, "") catch _ => return
+    panic(`signed in at {skipped.state.stage}`)
+}
+
+test "a server that says ready at once is refused" {
+    assert run([Backend.Ready(status: "I")], "pencil").contains("ready before")
+}
+
+test "a server proof for another password is refused" {
+    assert run([sasl(), first(), Backend.SaslFinal(data: proof("other")), Backend.AuthOk, Backend.Ready(status: "I")], "pencil").contains("didn't prove")
+}
+
+test "a final message before the server's first is refused" {
+    assert run([sasl(), Backend.SaslFinal(data: "v=".bytes()), Backend.AuthOk, Backend.Ready(status: "I")], "pencil").contains("out of order")
+}
+
+test "cleartext, MD5 and no SCRAM are refused" {
+    assert run([Backend.AuthOther(code: 3)], "pencil").contains("weaker")
+    assert run([Backend.AuthOther(code: 5)], "pencil").contains("weaker")
+    assert run([Backend.AuthSasl(mechanisms: ["SCRAM-SHA-1"])], "pencil").contains("no SCRAM-SHA-256")
+}
+
+test "a huge SCRAM message is refused before it is read" {
+    const big = Backend.SaslContinue(data: "r=".bytes() + Bytes([97]) + "x".repeat(5_000).bytes())
+    assert run([sasl(), big], "pencil").contains("too long")
+}
+
+test "a server error while signing in is passed on" {
+    assert run([Backend.ErrorResponse(fields: {"C": "28P01", "M": "password authentication failed"})], "pencil").contains("28P01")
+}

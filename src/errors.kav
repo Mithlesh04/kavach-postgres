@@ -1,0 +1,55 @@
+// `PgError` from the errors of the parts below it, and as people read it.
+
+use pg
+use pg.{PgError}
+use link.{LinkError}
+use auth.{AuthError}
+use server
+use sql
+use std.json
+
+/// A connection's failure as a `PgError`. A connection the server closed
+/// after sending an error gives that error.
+pub(out) fn from_link(e: LinkError) -> PgError {
+    match e {
+        LinkError.Network(error) => PgError.Network(error: error),
+        LinkError.Closed(last) => if last.is_empty() { PgError.Closed } else { PgError.Server(error: server.from_fields(last)) },
+        LinkError.Protocol(reason) => PgError.Protocol(reason: reason),
+        LinkError.TooLarge(limit) => PgError.Invalid(problems: [LiteralProblem(at: 0, length: 1, message: `the answer is larger than max_result ({limit} bytes)`, hint: "select fewer rows or columns, or raise Settings.max_result")]),
+    }
+}
+
+/// A failed sign-in as a `PgError`.
+pub(out) fn from_auth(e: AuthError) -> PgError {
+    match e {
+        AuthError.Refused(reason) => PgError.Auth(reason: reason),
+        AuthError.Server(fields) => PgError.Server(error: server.from_fields(fields)),
+    }
+}
+
+/// An error as people read it: the SQL with the problem marked, and a hint.
+pub(out) fn explain(e: PgError, text: String) -> String {
+    match e {
+        PgError.Server(se) => server.explain(se, text),
+        PgError.Invalid(problems) => problems.map(p => sql.explain(text, p)).join(`\n`),
+        PgError.Network(error) => `error: the network failed: {error}`,
+        PgError.Closed => "error: the server closed the connection",
+        PgError.Protocol(reason) => `error: the server's answer can't be used: {reason}`,
+        PgError.Auth(reason) => `error: signing in failed: {reason}`,
+        PgError.RolledBack(reason) => `error: rolled back: {reason}`,
+        PgError.Migration(version, name, reason) => `error: migration {version} ({name}) failed, and nothing of it was kept:\n{reason}`,
+        PgError.Busy(waited) => `error: every connection of the pool stayed taken for {waited.ms} ms\n  hint: give connections back sooner, or make the pool larger`,
+        PgError.Step(index, error) => `in statement {index + 1} of the batch:\n{explain(error, text)}`,
+        PgError.Decode(error) =>`error: a row doesn't fit its record: {error}\n  hint: check the query with db.check<T>(query)`,
+    }
+}
+
+/// Rows as `T`s, skipping columns `T` has no field for: a migration that
+/// adds one breaks nothing.
+pub(out) fn decode_rows<T>(rows: [Json]) -> [T] ! PgError {
+    let out: [T] = []
+    for row in rows {
+        out.push(json.decode_value<T>(row, unknown: JsonUnknown.Ignore) catch e => fail PgError.Decode(error: e))
+    }
+    out
+}

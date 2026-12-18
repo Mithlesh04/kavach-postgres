@@ -1,0 +1,54 @@
+// Checking a query against a live database without running it (`db.check`):
+// what `check_sql` sees, what the server finds when it prepares it, and how
+// its result fits a record. Uses only the client's public methods.
+
+use std.json
+use pg
+use pg.{Client, PgError, Query}
+use wire.{Column}
+use syntax
+use server
+use server.{ServerError}
+use shape
+
+type Name {
+    name: String
+}
+
+type Nullable {
+    nullable: Bool
+}
+
+/// Every problem `sql` has, for rows described by `schema`.
+pub(out) fn against(db: Client, sql: String, schema: Json) -> [LiteralProblem] ! PgError uses Net {
+    const found = syntax.check_sql(sql)
+    if found.any(p => not p.warning) {
+        return found
+    }
+    const columns = db.describe(Query.of(sql)) catch e => {
+        match e {
+            PgError.Server(se) => return [found, [try suggestion(db, server.as_problem(se, sql), se)]].flat_map(x => x),
+            _ => fail e,
+        }
+    }
+    [found, shape.compare(sql, columns, schema, try nullable(db, columns))].flat_map(x => x)
+}
+
+/// For a missing table, the closest name among the tables there are.
+fn suggestion(db: Client, problem: LiteralProblem, se: ServerError) -> LiteralProblem ! PgError uses Net {
+    if se.code != "42P01" {
+        return problem
+    }
+    const names = (try db.query<Name>(shape.tables_sql(), [])).map(n => json.of({"name": json.of(n.name)}))
+    shape.suggest_table(problem, se.message, names)
+}
+
+/// Which of `columns` may hold NULL, from the tables they come from.
+fn nullable(db: Client, columns: [Column]) -> {String: Bool} ! PgError uses Net {
+    let out: {String: Bool} = {:}
+    for c in columns.filter(c => c.table_oid != 0) {
+        const rows = try db.query<Nullable>(shape.nullable_sql(), [json.of(c.table_oid), json.of(c.number)])
+        out[c.name] = not rows.is_empty() and rows[0].nullable
+    }
+    out
+}

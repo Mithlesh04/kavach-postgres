@@ -1,0 +1,257 @@
+// One connection's plumbing: the socket, the bytes read but not yet used,
+// the server's transaction status, and the limits on time and size. It
+// reads the server's answers and keeps the protocol in step; it knows
+// nothing of queries (lib.kav) and has its own error type, so it needs
+// nothing from the package root.
+
+use std.net
+use wire
+use wire.{Backend, Note}
+use read
+use server
+use sql
+use std.time
+
+/// Why a connection failed. `Closed` holds the error fields the server
+/// sent just before closing, when it sent some (a shutdown, a timeout).
+pub(out) type LinkError =
+    Network(error: NetError) |
+    Closed(last: {String: String}) |
+    Protocol(reason: String) |
+    TooLarge(limit: Int)
+
+/// A connection, signed in or about to be.
+pub(out) type Link {
+    conn: Connection
+    held: Shared<Bytes>
+    ready: Shared<String>
+    busy: Shared<Bool>
+    owed: Shared<Int>
+    wait: Duration
+    max_result: Int
+    born: Int
+    used: Shared<Int>
+    lifetime: Duration
+    inbox: Shared<[Note]>
+    outbox: Shared<Bytes>
+
+    /// One message from the server, while signing in.
+    pub fn next(self) -> Backend ! LinkError uses Net {
+        while true {
+            const have = self.held.get()
+            const r = read.next(have) catch e => fail self.broke(LinkError.Protocol(reason: `{e}`))
+            if let got = r {
+                self.held.update(_ => have[got.used:])
+                return got.message
+            }
+            const more = (self.conn.read().timeout(self.wait) catch e => fail self.broke(LinkError.Network(error: e))) ?? fail self.broke(LinkError.Closed(last: {:}))
+            self.held.update(h => h + more)
+        }
+        fail LinkError.Closed(last: {:})
+    }
+
+    /// Sends `data`, all of it.
+    pub fn send(self, data: Bytes) ! LinkError uses Net {
+        self.conn.write(data).timeout(self.wait) catch e => fail self.broke(LinkError.Network(error: e))
+    }
+
+    /// Marks the connection as unusable, and gives back `e`.
+    fn broke(self, e: LinkError) -> LinkError {
+        self.ready.update(_ => "X")
+        e
+    }
+
+    /// The transaction status the server last gave: `I` idle, `T` in a
+    /// transaction, `E` in a failed one; `X` once the connection broke.
+    pub fn status(self) -> String {
+        self.ready.get()
+    }
+
+    /// Whether nothing is half done: not broken, no query waiting for its
+    /// answer, no bytes left unread.
+    pub fn idle(self) -> Bool {
+        self.status() != "X" and not self.busy.get() and self.held.get().is_empty()
+    }
+
+    /// How long since the last answer was read: a pool checks a connection
+    /// that sat this long, since the server may have gone meanwhile.
+    pub fn quiet_ms(self) -> Int {
+        time.monotonic_ms() - self.used.get()
+    }
+
+    /// Whether the connection has lived longer than its lifetime: a pool
+    /// then closes it rather than use it again.
+    pub fn expired(self) -> Bool {
+        time.monotonic_ms() - self.born > self.lifetime.ms
+    }
+
+    /// Sends the package's own fixed `sql` without waiting: its answer is
+    /// read, and dropped, before the next query's.
+    pub fn send_later(self, sql: String) ! LinkError uses Net {
+        try self.send(wire.query(sql))
+        self.owed.update(n => n + 1)
+    }
+
+    /// Sends `data`, which ends with a Sync, and reads the answer up to the
+    /// server's ReadyForQuery, after the answers still owed to earlier
+    /// writes. Busy meanwhile; broken on any network or protocol failure,
+    /// or an answer over `max_result` bytes. A large message is gathered
+    /// whole before it is read, and read once. `within` replaces the
+    /// connection's own limit on each read and write.
+    pub fn exchange(self, data: Bytes, extended: Bool = true, within: Duration? = none) -> [Backend] ! LinkError uses Net {
+        const wait = within ?? self.wait
+        self.busy.update(_ => true)
+        self.conn.write(data).timeout(wait) catch e => fail self.broke(LinkError.Network(error: e))
+        const owed = self.owed.get()
+        let parts: [Bytes] = [self.held.get()]
+        let total = parts[0].len()
+        let wanted = 0
+        let seen = 0
+        let used = 0
+        let out: [Backend] = []
+        while true {
+            if total >= wanted {
+                const buf = read.join(parts)
+                const f = read.frames(buf, owed + 1 - seen) catch e => fail self.broke(LinkError.Protocol(reason: `{e}`))
+                used += buf.len() - f.rest.len()
+                for m in f.messages {
+                    try self.notice(m, seen < owed, extended)
+                    out.push(m)
+                    if let status = ready_status(m) {
+                        seen += 1
+                        self.ready.update(_ => status)
+                        if seen == owed {
+                            out = []
+                        }
+                    }
+                }
+                if used > self.max_result {
+                    fail self.broke(LinkError.TooLarge(limit: self.max_result))
+                }
+                if seen > owed {
+                    self.held.update(_ => f.rest)
+                    break
+                }
+                parts = [f.rest]
+                total = f.rest.len()
+                wanted = f.wanted
+            }
+            const more = (self.conn.read().timeout(wait) catch e => fail self.broke(LinkError.Network(error: e))) ?? fail self.broke(LinkError.Closed(last: last_error(out)))
+            parts.push(more)
+            total += more.len()
+        }
+        self.owed.update(_ => 0)
+        self.busy.update(_ => false)
+        self.outbox.update(_ => Bytes([]))
+        self.used.update(_ => time.monotonic_ms())
+        out
+    }
+
+    /// Acts on a message as it arrives: refuses an encoding other than
+    /// UTF-8, a failed reset, replication, and COPY FROM STDIN (answered
+    /// with CopyFail; in the extended protocol a Sync follows, since the
+    /// server ignored the first).
+    fn notice(self, m: Backend, owed: Bool, extended: Bool) ! LinkError uses Net {
+        match m {
+            Backend.ParameterStatus(name, value) => {
+                if name == "client_encoding" and value != "UTF8" {
+                    fail self.broke(LinkError.Protocol(reason: `the server switched client_encoding to {sql.clean(value)}: pg speaks UTF-8 only`))
+                }
+                if name == "DateStyle" and not value.starts_with("ISO") {
+                    fail self.broke(LinkError.Protocol(reason: `the server switched DateStyle to {sql.clean(value)}: pg reads dates in ISO order only`))
+                }
+            },
+            Backend.ErrorResponse(_) => {
+                if owed {
+                    fail self.broke(LinkError.Protocol(reason: "resetting the connection failed"))
+                }
+            },
+            Backend.Notification(note) => {
+                self.inbox.update(n => [n, [note]].flat_map(x => x))
+            },
+            Backend.CopyIn => {
+                const data = self.outbox.get()
+                self.outbox.update(_ => Bytes([]))
+                const after = if extended { wire.sync() } else { Bytes([]) }
+                try self.send(if data.is_empty() { wire.copy_fail("no data was given for this COPY: use db.copy_in") + after } else { data + after })
+            },
+            Backend.CopyBoth => fail self.broke(LinkError.Protocol(reason: "the server started replication, which pg doesn't do")),
+            _ => {},
+        }
+    }
+
+    /// The notifications that came, waiting up to `within` for one when
+    /// none has: they arrive between queries as well as during them.
+    pub fn wait(self, within: Duration) -> [Note] ! LinkError uses Net {
+        if self.inbox.get().is_empty() and not self.busy.get() and self.status() != "X" {
+            const more = self.conn.read().timeout(within) catch e => {
+                if timed_out(LinkError.Network(error: e)) {
+                    return []
+                }
+                fail self.broke(LinkError.Network(error: e))
+            }
+            const got = more ?? fail self.broke(LinkError.Closed(last: {:}))
+            let buf = self.held.get() + got
+            while true {
+                const r = read.next(buf) catch e => fail self.broke(LinkError.Protocol(reason: `{e}`))
+                const one = r ?? break
+                try self.notice(one.message, false, true)
+                buf = buf[one.used:]
+            }
+            self.held.update(_ => buf)
+        }
+        const notes = self.inbox.get()
+        self.inbox.update(_ => [])
+        notes
+    }
+
+    /// Keeps COPY data to send when the server asks for it.
+    pub fn stage(self, data: Bytes) {
+        self.outbox.update(_ => data)
+    }
+
+    /// Says goodbye and closes the connection.
+    pub fn close(self) uses Net {
+        self.conn.write(wire.terminate()) catch _ => {}
+        self.conn.close()
+    }
+}
+
+/// A link on `conn`, with `wait` as the longest any read or write may take,
+/// used for at most `lifetime`.
+pub(out) fn open(conn: Connection, wait: Duration, max_result: Int, lifetime: Duration) -> Link {
+    Link(conn: conn, held: Shared(Bytes([])), ready: Shared("I"), busy: Shared(false), owed: Shared(0), wait: wait, max_result: max_result, born: time.monotonic_ms(), used: Shared(time.monotonic_ms()), lifetime: lifetime, inbox: Shared([]), outbox: Shared(Bytes([])))
+}
+
+/// Whether `e` says a read or write took longer than allowed.
+pub(out) fn timed_out(e: LinkError) -> Bool {
+    match e {
+        LinkError.Network(error) => match error {
+            NetError.TimedOut => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// The transaction status a ReadyForQuery message carries.
+fn ready_status(m: Backend) -> String? {
+    match m {
+        Backend.Ready(status) => status,
+        _ => none,
+    }
+}
+
+/// The fields of the last error among `got`, or none.
+fn last_error(got: [Backend]) -> {String: String} {
+    let out: {String: String} = {:}
+    for m in got {
+        match m {
+            Backend.ErrorResponse(fields) => {
+                out = fields
+            },
+            _ => {},
+        }
+    }
+    out
+}

@@ -1,0 +1,186 @@
+// Every column type pg reads, with its edge values and NULL, as the JSON a
+// record field reads; then parameters of every kind, as the text the
+// server takes. Each table row is one case: a failure shows its text.
+
+fn num(t: String) -> Json {
+    json.parse(t) catch _ => json.of(`not a JSON number: {t}`)
+}
+
+test "every scalar type, each edge value, into JSON" {
+    const cases: [(String?, Int, Json)] = [
+        // bool
+        ("t", 16, json.of(true)),
+        ("f", 16, json.of(false)),
+        // int2, int4, int8, oid: the edges of each
+        ("-32768", 21, json.of(-32_768)),
+        ("32767", 21, json.of(32_767)),
+        ("-2147483648", 23, json.of(-2_147_483_648)),
+        ("2147483647", 23, json.of(2_147_483_647)),
+        ("-9223372036854775808", 20, json.of(-9_223_372_036_854_775_807 - 1)),
+        ("9223372036854775807", 20, json.of(9_223_372_036_854_775_807)),
+        ("0", 20, json.of(0)),
+        ("4294967295", 26, json.of(4_294_967_295)),
+        // float4, float8: numbers, and the three that JSON can't hold
+        ("1.5", 700, json.of(1.5)),
+        ("-2.25", 701, json.of(-2.25)),
+        ("1e+308", 701, json.of(1e308)),
+        ("NaN", 700, json.of("NaN")),
+        ("Infinity", 701, json.of("Infinity")),
+        ("-Infinity", 701, json.of("-Infinity")),
+        // numeric: digits kept, NaN and the infinities (PostgreSQL 14+) as text
+        ("0", 1700, num("0")),
+        ("-0.000001", 1700, num("-0.000001")),
+        ("123456789012345678901234567890.123456789", 1700, num("123456789012345678901234567890.123456789")),
+        ("NaN", 1700, json.of("NaN")),
+        ("Infinity", 1700, json.of("Infinity")),
+        ("-Infinity", 1700, json.of("-Infinity")),
+        // json and jsonb: parsed; a JSON null is JSON null
+        (`\{"a":[1,null,"x"]}`, 114, num(`\{"a":[1,null,"x"]}`)),
+        (`"x"`, 3802, json.of("x")),
+        ("null", 3802, json.of(none)),
+        ("[]", 3802, json.of([])),
+        // text kinds: as they are, spaces, quotes and non-ASCII kept
+        ("", 25, json.of("")),
+        ("  padded  ", 1043, json.of("  padded  ")),
+        ("ab  ", 1042, json.of("ab  ")),
+        ("pg_class", 19, json.of("pg_class")),
+        ("x", 18, json.of("x")),
+        (`naïve "quoted" 漢字 \\ back`, 25, json.of(`naïve "quoted" 漢字 \\ back`)),
+        // dates and times of day: already ISO 8601
+        ("2024-02-29", 1082, json.of("2024-02-29")),
+        ("03:04:05.123456", 1083, json.of("03:04:05.123456")),
+        ("03:04:05+05:30", 1266, json.of("03:04:05+05:30")),
+        // timestamps: ISO 8601, offsets of whole hours given minutes
+        ("2024-01-02 03:04:05", 1114, json.of("2024-01-02T03:04:05")),
+        ("2024-01-02 03:04:05.5", 1114, json.of("2024-01-02T03:04:05.5")),
+        ("2024-01-02 03:04:05+00", 1184, json.of("2024-01-02T03:04:05+00:00")),
+        ("2024-01-02 03:04:05-03:30", 1184, json.of("2024-01-02T03:04:05-03:30")),
+        ("1900-01-01 05:53:28+05:53:28", 1184, json.of("1900-01-01T05:53:28+05:53:28")),
+        ("infinity", 1184, json.of("infinity")),
+        ("-infinity", 1114, json.of("-infinity")),
+        ("0044-03-15 12:00:00 BC", 1114, json.of("0044-03-15 12:00:00 BC")),
+        // intervals: ISO 8601, as IntervalStyle iso_8601 sends them
+        ("P1Y2M3DT4H5M6.5S", 1186, json.of("P1Y2M3DT4H5M6.5S")),
+        ("PT0S", 1186, json.of("PT0S")),
+        ("P-1D", 1186, json.of("P-1D")),
+        // bytea: base64; text that isn't hex is kept
+        ("\x", 17, json.of("")),
+        ("\x00ff10", 17, json.of("AP8Q")),
+        ("\xDEADBEEF", 17, json.of("3q2+7w==")),
+        ("\x6", 17, json.of("\x6")),
+        // uuid, inet, cidr, macaddr, money, bit: text
+        ("0190163d-8694-739b-aea5-966c26f8ad91", 2950, json.of("0190163d-8694-739b-aea5-966c26f8ad91")),
+        ("10.1.2.3", 869, json.of("10.1.2.3")),
+        ("2001:db8::/32", 650, json.of("2001:db8::/32")),
+        ("08:00:2b:01:02:03", 829, json.of("08:00:2b:01:02:03")),
+        ("$1.50", 790, json.of("$1.50")),
+        ("1010", 1560, json.of("1010")),
+        // a type pg doesn't know: text
+        ("(1,2)", 600, json.of("(1,2)")),
+        ("anything", 99_999, json.of("anything")),
+    ]
+    for (text, oid, want) in cases {
+        assert (text, oid, value(text, oid)) == (text, oid, want)
+    }
+}
+
+test "NULL is JSON null for every type" {
+    for oid in [16, 17, 20, 21, 23, 25, 26, 114, 700, 701, 1007, 1043, 1082, 1083, 1114, 1184, 1186, 1700, 2950, 3802, 99_999] {
+        assert (oid, value(none, oid)) == (oid, json.of(none))
+    }
+}
+
+test "a number column whose text isn't a number keeps the text" {
+    for (text, oid) in [("12abc", 23), ("", 20), ("1.5", 21), ("one", 700), ("1,5", 1700)] {
+        assert (text, value(text, oid)) == (text, json.of(text))
+    }
+}
+
+test "a row keeps the first of two columns with one name" {
+    const columns = [Column(name: "id", type_oid: 23), Column(name: "id", type_oid: 25), Column(name: "note", type_oid: 25)]
+    const got = row(columns, ["1", "two", none])
+    assert got == json.of({"id": json.of(1), "note": json.of(none)})
+}
+
+test "an empty row is an empty object" {
+    assert row([], []) == json.of({:})
+}
+
+test "parameters of every kind, as the server's text" {
+    const cases: [(Json, Int, String?)] = [
+        (json.of(none), 0, none),
+        (json.of(none), 23, none),
+        (json.of(none), 17, none),
+        (json.of(""), 25, ""),
+        (json.of("pen"), 0, "pen"),
+        (json.of(0), 0, "0"),
+        (json.of(-9_223_372_036_854_775_807 - 1), 20, "-9223372036854775808"),
+        (json.of(1.5), 701, "1.5"),
+        (json.of(true), 16, "true"),
+        (json.of(false), 0, "false"),
+        // lists: arrays, each element quoted, NULL bare, nesting kept
+        (json.of([]), 1007, "{}"),
+        (json.of([1, 2]), 1007, `\{"1","2"}`),
+        (json.of([json.of([1, 2]), json.of([3, 4])]), 1007, `\{\{"1","2"},\{"3","4"}}`),
+        (json.of([json.of("a,b"), json.of("{x}"), json.of(`q"`), json.of(`b\\`), json.of(none)]), 1009, `\{"a,b","\{x}","q\\"","b\\\\",NULL}`),
+        (json.of([json.of(true), json.of(false)]), 1000, `\{"true","false"}`),
+        // json and jsonb take JSON text, lists and objects alike
+        (json.of([1, 2]), 114, "[1,2]"),
+        (json.of({"a": json.of([json.of(none)])}), 3802, `\{"a":[null]}`),
+        (json.of({"a": json.of(1)}), 0, `\{"a":1}`),
+        // bytea: base64 in, hex out; hex text passes as written
+        (json.of("aGk="), 17, "\x6869"),
+        (json.of(""), 17, "\x"),
+        (json.of("-_8="), 17, "\xfbff"),
+        (json.of("\x6869"), 17, "\x6869"),
+        (json.of([json.of("AP8="), json.of(none)]), 1001, `\{"\\\\x00ff",NULL}`),
+        // the new standard types travel as their text
+        (json.of("0190163d-8694-739b-aea5-966c26f8ad91"), 2950, "0190163d-8694-739b-aea5-966c26f8ad91"),
+        (json.of("P1M2DT3H"), 1186, "P1M2DT3H"),
+        (json.of("10.0.0.0/8"), 650, "10.0.0.0/8"),
+    ]
+    for (v, oid, want) in cases {
+        assert (v, oid, param(v, oid)) == (v, oid, want)
+    }
+}
+
+// A bool isn't here: the server writes `t`, and takes `true` back.
+test "what a value reads as and writes as agree" {
+    const cases: [(String, Int)] = [
+        ("42", 23), ("-7", 20), ("2.5", 701), ("hello", 25), ("2024-02-29", 1082),
+        ("\x00ff10", 17), ("P1D", 1186), ("[1,2]", 3802),
+    ]
+    for (text, oid) in cases {
+        const back = param(value(text, oid), oid) ?? panic(`{text}: none`)
+        const again = value(back, oid)
+        assert (text, again) == (text, value(text, oid))
+    }
+}
+
+test "which values need their parameter's type" {
+    const cases: [(Json, Bool)] = [
+        (json.of([1]), true),
+        (json.of([]), true),
+        (json.of("aGk="), true),
+        (json.of(""), true),
+        (json.of("pen!"), false),
+        (json.of(2), false),
+        (json.of(true), false),
+        (json.of(none), false),
+        (json.of({"a": json.of(1)}), false),
+    ]
+    for (v, want) in cases {
+        assert (v, needs_type(v)) == (v, want)
+    }
+}
+
+test "how many rows a command changed, for every command tag" {
+    const cases: [(String, Int)] = [
+        ("INSERT 0 1", 1), ("INSERT 0 0", 0), ("UPDATE 12", 12), ("DELETE 3", 3), ("SELECT 5", 5),
+        ("MERGE 2", 2), ("MOVE 4", 4), ("FETCH 6", 6), ("COPY 1000000", 1_000_000),
+        ("CREATE TABLE", 0), ("BEGIN", 0), ("", 0),
+    ]
+    for (tag, want) in cases {
+        assert (tag, changed(tag)) == (tag, want)
+    }
+}

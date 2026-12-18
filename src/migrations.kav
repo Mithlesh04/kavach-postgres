@@ -1,0 +1,118 @@
+// Migrations: numbered SQL scripts, each applied once, in order, recorded
+// in a table with a checksum (`pg.migrate`). What to apply is planned by
+// the shared `sql` package; this file runs the plan on PostgreSQL.
+
+use std.json
+use pg
+use pg.{Client, PgError, Script, script, sql}
+use errors
+use sql.migrations
+use sql.migrations.{Applied}
+
+/// One migration. `sql` may hold several statements. Most run inside a
+/// transaction, so a failure leaves nothing half done; set `transaction`
+/// to false for one that can't (`CREATE INDEX CONCURRENTLY`).
+pub(out) type Migration {
+    pub version: Int
+    pub name: String
+    pub sql: Script
+    pub transaction: Bool = true
+}
+
+/// The SHA-256 of a migration's SQL, as hex: a migration may not change
+/// once applied (sql.migrations).
+pub(out) fn checksum(m: Migration) -> String {
+    migrations.checksum(shared(m))
+}
+
+/// `m` as the shared `sql` package plans it: its SQL as text.
+fn shared(m: Migration) -> migrations.Migration {
+    migrations.Migration(version: m.version, name: m.name, sql: m.sql.raw(), transaction: m.transaction)
+}
+
+/// The migrations still to apply, in order, or every reason not to apply
+/// any (sql.migrations): versions not above 0, repeated or out of order;
+/// a migration whose SQL changed after it was applied; one the database
+/// has and the program doesn't.
+pub(out) fn plan(list: [Migration], applied: [Applied]) -> [Migration] ! [LiteralProblem]
+    example plan([Migration(version: 1, name: "a", sql: script"select 1")], []) == [Migration(version: 1, name: "a", sql: script"select 1")]
+    example (plan([Migration(version: 2, name: "b", sql: script"select 2"), Migration(version: 1, name: "a", sql: script"select 3")], []) catch _ => []) == []
+{
+    const todo = try migrations.plan(list.map(m => shared(m)), applied)
+    list.filter(m => todo.any(t => t.version == m.version))
+}
+
+/// The table that records applied migrations.
+pub(out) fn table_sql() -> Script {
+    script"create table if not exists kavach_migrations (version bigint primary key, name text not null, checksum text not null, applied_at timestamptz not null default now())"
+}
+
+/// The advisory lock that keeps two programs from migrating at once: a
+/// fixed number, "kava" in ASCII.
+pub(out) fn lock_key() -> Int
+    example lock_key() == 1_801_549_409
+{
+    1_801_549_409
+}
+
+type Locked {
+    locked: Bool
+}
+
+/// Takes the advisory lock, asking again every 0.2 s for up to 10 minutes.
+/// Waiting inside `pg_advisory_lock` would deadlock with another program's
+/// `CREATE INDEX CONCURRENTLY`, which waits for every older statement.
+fn lock(db: Client, key: [Json]) ! PgError uses Net {
+    for _ in 0..3_000 {
+        if (try db.query<Locked>(sql"select pg_try_advisory_lock($1) as locked", key))[0].locked {
+            return
+        }
+        const _ = try db.exec(sql"select pg_sleep(0.2)")
+    }
+    fail PgError.Migration(version: 0, name: "lock", reason: "another program has been migrating this database for 10 minutes")
+}
+
+/// Applies the migrations the database doesn't have yet, holding the
+/// advisory lock meanwhile; gives how many it applied.
+pub(out) fn run(db: Client, list: [Migration]) -> Int ! PgError uses Net {
+    if db.via_pooler() {
+        fail PgError.Invalid(problems: [LiteralProblem(at: 0, length: 1, message: "migrations need a direct connection, not one through a pooler", hint: "connect to the database itself to migrate: a pooler in transaction mode can't hold the migration lock for one session")])
+    }
+    const key = [json.of(lock_key())]
+    try lock(db, key)
+    const applied = locked(db, list) catch e => {
+        const _ = db.exec(sql"select pg_advisory_unlock($1)", key) catch _ => 0
+        fail e
+    }
+    const _ = try db.exec(sql"select pg_advisory_unlock($1)", key)
+    applied
+}
+
+fn locked(db: Client, list: [Migration]) -> Int ! PgError uses Net {
+    try db.script(table_sql())
+    const done = try db.query<Applied>(sql"select version, name, checksum from kavach_migrations order by version", [])
+    const todo = plan(list, done) catch problems => fail PgError.Invalid(problems: problems)
+    for m in todo {
+        try apply(db, m)
+    }
+    todo.len()
+}
+
+/// Applies migration `m` and records it, in one transaction unless `m`
+/// says otherwise.
+fn apply(db: Client, m: Migration) ! PgError uses Net {
+    if m.transaction {
+        try db.script(script"begin")
+    }
+    db.script(m.sql) catch e => {
+        db.script(script"rollback") catch _ => {}
+        fail PgError.Migration(version: m.version, name: m.name, reason: errors.explain(e, m.sql.raw()))
+    }
+    const _ = try db.exec(sql"insert into kavach_migrations (version, name, checksum) values ($1, $2, $3)", [json.of(m.version), json.of(m.name), json.of(checksum(m))])
+    if m.transaction {
+        try db.script(script"commit")
+        if db.status() != "I" {
+            fail PgError.Migration(version: m.version, name: m.name, reason: "the server rolled it back")
+        }
+    }
+}

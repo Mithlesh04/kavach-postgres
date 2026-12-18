@@ -1,0 +1,149 @@
+// The first checks: rows into records, the early checks, a migration
+// under a prepared query, transactions, and a pool shared by tasks.
+
+use pg
+use pg.{sql, script}
+use pg.{Settings, PgError, Client, Query}
+use std.json
+
+type Order {
+    id: Int
+    item: String
+    qty: Int
+    note: String?
+}
+
+type Wrong {
+    id: String
+    item: String
+    missing: Int
+    note: String
+}
+
+pub fn shows(e: PgError, q: Query?, part: String) uses Console {
+    const text = pg.explain(e, q)
+    print(text)
+    assert text.contains(part)
+}
+
+/// `sql` must be refused, with `part` in the explanation.
+pub fn refused(db: Client, q: Query, params: [Json], part: String) uses Net, Console {
+    const n = db.exec(q, params) catch e => {
+        shows(e, q, part)
+        return
+    }
+    panic(`expected an error, got {n}`)
+}
+
+/// Signing in with `s` must fail, with `part` in the explanation.
+pub fn connect_refused(s: Settings, part: String) uses Net, Console {
+    const db = pg.connect(s) catch e => {
+        shows(e, none, part)
+        return
+    }
+    db.close()
+    panic("expected signing in to fail")
+}
+
+pub fn story(db: Client) ! PgError uses Net, Console {
+    const _ = try db.exec(sql"drop table if exists orders")
+    const _ = try db.exec(sql"create table orders (id serial primary key, item text not null, qty int not null, note text)")
+    print(`insert: {try db.exec(sql"insert into orders (item, qty) values ($1, $2), ($3, $4)", [json.of("pen"), json.of(2), json.of("ink"), json.of(5)])}`)
+
+    const rows = try db.query<Order>(sql"select id, item, qty, note from orders where qty > $1 order by id", [json.of(1)])
+    print(`rows: {rows}`)
+    assert rows.len() == 2 and rows[0].item == "pen" and rows[0].note == none
+
+    // Checked before it is sent: no server needed.
+    const unclosed = pg.dynamic("select id from orders where item = 'pen")
+    refused(db, unclosed, [], "never closed")
+    const question = pg.dynamic("select id from orders where item = ?")
+    refused(db, question, [], "$1")
+
+    // Found by the server, pointed at in the SQL, with a suggestion.
+    const typo = sql"select id, item from ordrs where qty > $1"
+    refused(db, typo, [json.of(1)], "^^^^^")
+    for p in try db.check<Order>(typo) {
+        print(pg.explain(PgError.Invalid(problems: [p]), typo))
+    }
+    const column = sql"select id, itme from orders"
+    refused(db, column, [], "42703")
+
+    // Values that don't fit, and too few values: refused before running.
+    const by_qty = sql"select id from orders where qty = $1"
+    refused(db, by_qty, [json.of("lots")], "$1 is integer")
+    refused(db, by_qty, [], "takes 1 value")
+
+    // A row type that doesn't fit, found without running the query.
+    const all = sql"select id, item, qty, note from orders"
+    const problems = try db.check<Wrong>(all)
+    print(pg.explain(PgError.Invalid(problems: problems), all))
+    assert problems.len() >= 3
+    assert (try db.check<Order>(all)).is_empty()
+
+    // A migration changes a prepared query's result: prepared again, once.
+    const star = sql"select * from orders order by id"
+    print(`before: {(try db.query<Order>(star, [])).len()}`)
+    const _ = try db.exec(sql"alter table orders add column extra int")
+    print(`after: {(try db.query<Order>(star, [])).len()}`)
+
+    // Transactions: the status follows the server.
+    const _ = try db.exec(sql"begin")
+    assert db.status() == "T"
+    const _ = db.exec(sql"select nope") catch _ => 0
+    assert db.status() == "E"
+    const _ = try db.exec(sql"rollback")
+    assert db.status() == "I"
+    const _ = try db.exec(sql"drop table orders")
+}
+
+type Count {
+    n: Int
+}
+
+/// One task's work on a pooled connection: count the rows, then leave a
+/// transaction open on purpose. The pool must roll it back.
+fn worker(p: pg.Pool, id: Int) -> Int ! PgError uses Net {
+    const db = try p.take()
+    const _ = try db.exec(sql"insert into visits (who) values ($1)", [json.of(id)])
+    const _ = try db.exec(sql"begin")
+    const _ = try db.exec(sql"insert into visits (who) values ($1)", [json.of(-id)])
+    p.give(db)
+    id
+}
+
+pub fn pooled(p: pg.Pool) ! PgError uses Net, Console {
+    const setup = try p.take()
+    const _ = try setup.exec(sql"drop table if exists visits")
+    const _ = try setup.exec(sql"create table visits (who int not null)")
+
+    // A transaction: committed when the work succeeds, rolled back when it fails.
+    const added = try pg.transaction(setup, tx => {
+        const _ = try tx.exec(sql"insert into visits (who) values (100), (101)")
+        2
+    })
+    assert added == 2
+    const failed = pg.transaction(setup, tx => {
+        const _ = try tx.exec(sql"insert into visits (who) values (102)")
+        const _ = try tx.exec(sql"select nope")
+        1
+    }) catch _ => 0
+    assert failed == 0
+    p.give(setup)
+
+    // Eight tasks share three connections.
+    let tasks: [Task<Int>] = []
+    for i in 1..=8 {
+        tasks.push(spawn worker(p, i))
+    }
+    for t in tasks {
+        const _ = t.wait() catch e => panic(`{e}`)
+    }
+    const check = try p.take()
+    const counts = try check.query<Count>(sql"select count(*)::int as n from visits")
+    print(`visits: {counts[0].n} (2 committed + 8 tasks; 8 open transactions rolled back)`)
+    assert counts[0].n == 10
+    assert check.status() == "I"
+    const _ = try check.exec(sql"drop table visits")
+    p.give(check)
+}

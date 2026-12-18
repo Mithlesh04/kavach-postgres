@@ -1,0 +1,48 @@
+// Settings that `check` takes and refuses, before any connection is
+// opened: keepalive, the socket path, and the ranges it already had.
+
+fn base() -> Settings {
+    Settings(address: "127.0.0.1:5432", user: "kv", password: "pw", database: "kv")
+}
+
+test "settings checked before connecting: each in range or refused" {
+    // What changes from `base()`, and whether `check` takes it.
+    const cases: [(String, Settings, Bool)] = [
+        ("defaults", base(), true),
+        ("keepalive off", base() with { keepalive: 0.ms }, true),
+        ("keepalive 3 s", base() with { keepalive: 3.seconds }, true),
+        ("keepalive 9 hours", base() with { keepalive: 540.minutes }, true),
+        ("keepalive 1 ms", base() with { keepalive: 1.ms }, false),
+        ("keepalive under 3 s", base() with { keepalive: 2_999.ms }, false),
+        ("keepalive over 9 hours", base() with { keepalive: 32_400_001.ms }, false),
+        ("socket path", base() with { socket: "/var/run/postgresql/.s.PGSQL.5432" }, true),
+        ("socket with no address", base() with { address: "", socket: "/tmp/.s.PGSQL.5432" }, true),
+        ("socket path with NUL", base() with { socket: `/tmp/a\u{0}b` }, false),
+        ("no user", base() with { user: "" }, false),
+        ("timeout under 1 s", base() with { timeout: 999.ms }, false),
+        ("connect_timeout 0", base() with { connect_timeout: 0.ms }, false),
+        ("max_result 0", base() with { max_result: 0 }, false),
+        ("statements -1", base() with { statements: -1 }, false),
+        ("statements 0", base() with { statements: 0 }, true),
+    ]
+    for (label, s, want) in cases {
+        assert (label, taken(s)) == (label, want)
+    }
+}
+
+test "a refusal says which settings are out of range" {
+    assert hint_of(base() with { keepalive: 1.ms }).contains("keepalive")
+}
+
+fn taken(s: Settings) -> Bool {
+    check(s) catch _ => return false
+    true
+}
+
+fn hint_of(s: Settings) -> String {
+    check(s) catch e => return match e {
+        PgError.Invalid(problems) => problems[0].hint,
+        _ => "",
+    }
+    ""
+}

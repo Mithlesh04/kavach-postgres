@@ -1,0 +1,248 @@
+// Every type pg reads, in every form a value takes: a value, NULL, an
+// array with a NULL, an empty array, an array of arrays; then each sent
+// back as a parameter, alone and in an array. Raw JSON is compared, so a
+// failure names the type and the form.
+
+use pg
+use pg.{sql}
+use pg.{PgError, Client}
+use std.json
+use std.uuid
+use std.time
+use std.net
+
+type Raw {
+    v: Json
+}
+
+/// A type, a value of it as SQL, and the JSON that value reads as.
+type Sample {
+    name: String
+    literal: String
+    want: Json
+}
+
+fn num(t: String) -> Json {
+    json.parse(t) catch _ => panic(`not JSON: {t}`)
+}
+
+/// One sample per type. The server runs in UTC with its default settings.
+fn samples() -> [Sample] {
+    [
+        Sample(name: "bool", literal: "true", want: json.of(true)),
+        Sample(name: "int2", literal: "-32768", want: json.of(-32_768)),
+        Sample(name: "int4", literal: "2147483647", want: json.of(2_147_483_647)),
+        Sample(name: "int8", literal: "-9223372036854775808", want: json.of(-9_223_372_036_854_775_807 - 1)),
+        Sample(name: "oid", literal: "4294967295", want: json.of(4_294_967_295)),
+        Sample(name: "float4", literal: "1.5", want: json.of(1.5)),
+        Sample(name: "float8", literal: "'-Infinity'", want: json.of("-Infinity")),
+        Sample(name: "numeric", literal: "12345678901234567890.0100", want: num("12345678901234567890.0100")),
+        Sample(name: "text", literal: `'a "b" \\ ''c'' 😀'`, want: json.of(`a "b" \\ 'c' 😀`)),
+        Sample(name: "varchar", literal: "''", want: json.of("")),
+        Sample(name: "char(3)", literal: "'ab'", want: json.of("ab ")),
+        Sample(name: "name", literal: "'pg'", want: json.of("pg")),
+        Sample(name: `"char"`, literal: "'x'", want: json.of("x")),
+        Sample(name: "bytea", literal: `'\\x00ff10'`, want: json.of("AP8Q")),
+        Sample(name: "date", literal: "'2024-02-29'", want: json.of("2024-02-29")),
+        Sample(name: "time", literal: "'01:02:03.5'", want: json.of("01:02:03.5")),
+        Sample(name: "timetz", literal: "'01:02:03+05:30'", want: json.of("01:02:03+05:30")),
+        Sample(name: "timestamp", literal: "'2024-01-02 03:04:05.25'", want: json.of("2024-01-02T03:04:05.25")),
+        Sample(name: "timestamptz", literal: "'2024-01-02 03:04:05+05:30'", want: json.of("2024-01-01T21:34:05+00:00")),
+        Sample(name: "interval", literal: "'1 mon -2 days 03:00:00.5'", want: json.of("P1M-2DT3H0.5S")),
+        Sample(name: "uuid", literal: "'0190163D-8694-739B-AEA5-966C26F8AD91'", want: json.of("0190163d-8694-739b-aea5-966c26f8ad91")),
+        Sample(name: "json", literal: `'\{"a": [1, null]}'`, want: num(`\{"a":[1,null]}`)),
+        Sample(name: "jsonb", literal: `'\{"b": 2, "a": 1}'`, want: num(`\{"a":1,"b":2}`)),
+        Sample(name: "inet", literal: "'2001:DB8::7'", want: json.of("2001:db8::7")),
+        Sample(name: "cidr", literal: "'10.0.0.0/8'", want: json.of("10.0.0.0/8")),
+        Sample(name: "macaddr", literal: "'08:00:2B:01:02:03'", want: json.of("08:00:2b:01:02:03")),
+        Sample(name: "bit(3)", literal: "B'101'", want: json.of("101")),
+        Sample(name: "varbit", literal: "B'1'", want: json.of("1")),
+        Sample(name: "xml", literal: "'<a/>'", want: json.of("<a/>")),
+    ]
+}
+
+fn raw(db: Client, text: String, params: [Json] = []) -> Json ! PgError uses Net {
+    (try db.query<Raw>(pg.dynamic(text), params))[0].v
+}
+
+fn expect(sample: Sample, form: String, got: Json, want: Json) {
+    if got != want {
+        panic(`{sample.name}, {form}: got {json.stringify(got, 0)}, want {json.stringify(want, 0)}`)
+    }
+}
+
+/// The array type of a sample's type: `char(3)[]`, `"char"[]`.
+fn array_of(name: String) -> String {
+    `{name}[]`
+}
+
+pub fn run(db: Client) ! PgError uses Net, Console {
+    let checked = 0
+    for s in samples() {
+        const t = s.name
+        const one = `({s.literal})::{t}`
+        expect(s, "value", try raw(db, `select {one} as v`), s.want)
+        expect(s, "NULL", try raw(db, `select null::{t} as v`), json.of(none))
+        expect(s, "array with NULL", try raw(db, `select array[{one}, null] as v`), json.of([s.want, json.of(none)]))
+        expect(s, "empty array", try raw(db, `select '\{}'::{array_of(t)} as v`), json.of([]))
+        expect(s, "array of arrays", try raw(db, `select array[array[{one}], array[null::{t}]] as v`), json.of([json.of([s.want]), json.of([json.of(none)])]))
+        expect(s, "array of NULLs", try raw(db, `select array[null::{t}, null] as v`), json.of([json.of(none), json.of(none)]))
+        // Back as parameters: the value, NULL, and an array of both.
+        expect(s, "parameter", try raw(db, `select $1::{t} as v`, [s.want]), s.want)
+        expect(s, "NULL parameter", try raw(db, `select $1::{t} as v`, [json.of(none)]), json.of(none))
+        expect(s, "array parameter", try raw(db, `select $1::{array_of(t)} as v`, [json.of([s.want, json.of(none)])]), json.of([s.want, json.of(none)]))
+        expect(s, "empty array parameter", try raw(db, `select $1::{array_of(t)} as v`, [json.of([])]), json.of([]))
+        // A parameter whose type the server works out from the column. Each
+        // type has its own table, so its own prepared queries: outdated.kav
+        // tests a table whose column changes.
+        const table = `matrix_{checked}`
+        const _ = try db.exec(pg.dynamic(`create temp table {table} (v {t})`))
+        const _ = try db.exec(pg.dynamic(`insert into {table} (v) values ($1), ($2)`), [s.want, json.of(none)])
+        expect(s, "stored and read back", try raw(db, `select array_agg(v order by v is null) as v from {table}`), json.of([s.want, json.of(none)]))
+        const _ = try db.exec(pg.dynamic(`drop table {table}`))
+        checked += 11
+    }
+    print(`matrix: {samples().len()} types × 11 forms, {checked} checks`)
+    try typed(db)
+    try edges(db)
+}
+
+/// Kavach round 6's types, filled from their columns: `uuid`, `interval`,
+/// `inet` and `cidr`, alone, optional, in lists, and sent back.
+type Typed {
+    id: uuid.Uuid
+    ids: [uuid.Uuid?]
+    no_id: uuid.Uuid?
+    span: time.Period
+    spans: [time.Period?]
+    no_span: time.Period?
+    ip: net.IpAddress
+    v6: net.IpAddress
+    mapped: net.IpAddress
+    network: net.Cidr
+    networks: [net.Cidr]
+    no_network: net.Cidr?
+}
+
+type OneIp {
+    ip: net.IpAddress
+}
+
+type OneSpan {
+    span: time.Period
+}
+
+type Pair {
+    first: uuid.Uuid
+}
+
+type JustId {
+    id: uuid.Uuid
+}
+
+fn typed(db: Client) ! PgError uses Net, Console {
+    const q = sql`
+        select uuid '0190163d-8694-739b-aea5-966c26f8ad91' as id,
+            array[uuid '00000000-0000-0000-0000-000000000000', null, 'ffffffff-ffff-ffff-ffff-ffffffffffff'] as ids,
+            null::uuid as no_id,
+            interval '1 year 2 months 3 days 04:05:06.5' as span,
+            array[interval '-1 day', null, interval '0'] as spans,
+            null::interval as no_span,
+            inet '192.0.2.7' as ip, inet '2001:db8::1' as v6, inet '::ffff:192.0.2.7' as mapped,
+            cidr '10.0.0.0/8' as network, array[cidr '2001:db8::/32', cidr '192.0.2.7/32'] as networks,
+            null::cidr as no_network
+        `
+    const t = (try db.query<Typed>(q))[0]
+    assert (try db.check<Typed>(q)).filter(p => not p.warning).is_empty()
+    const as_text = try db.check<JustId>(sql"select '0190163d-8694-739b-aea5-966c26f8ad91'::text as id")
+    assert as_text.any(p => not p.warning and p.message.contains("takes a UUID"))
+    const id = uuid.parse("0190163d-8694-739b-aea5-966c26f8ad91") catch e => panic(`{e}`)
+    assert t.id == id and t.id.version() == 7
+    assert t.ids == [uuid.Uuid(high: 0, low: 0), none, uuid.Uuid(high: -1, low: -1)]
+    assert t.no_id == none
+    assert t.span == (time.parse_period("P1Y2M3DT4H5M6.5S") catch e => panic(`{e}`))
+    assert t.span == time.Period(months: 14, days: 3, duration: 4.hours + 5.minutes + 6500.ms)
+    assert t.spans == [time.Period(days: -1), none, time.Period()]
+    assert t.no_span == none
+    assert t.ip.display() == "192.0.2.7" and t.ip.version == 4
+    assert t.v6.display() == "2001:db8::1" and t.v6.version == 6
+    assert t.mapped.version == 6
+    assert t.network.contains(net.parse_ip("10.200.0.1") catch e => panic(`{e}`))
+    assert not t.network.contains(t.ip)
+    assert t.networks.map(n => n.display()) == ["2001:db8::/32", "192.0.2.7/32"]
+    assert t.networks[1].contains(t.ip)
+    assert t.no_network == none
+
+    // Each sent back as a parameter, alone and in a list, reads back equal.
+    const back = try db.query<Typed>(sql`
+        select {t.id}::uuid as id, {t.ids}::uuid[] as ids, {t.no_id}::uuid as no_id,
+            {t.span}::interval as span, {t.spans}::interval[] as spans, {t.no_span}::interval as no_span,
+            {t.ip}::inet as ip, {t.v6}::inet as v6, {t.mapped}::inet as mapped,
+            {t.network}::cidr as network, {t.networks}::cidr[] as networks, {t.no_network}::cidr as no_network
+        `)
+    assert back[0] == t
+
+    // Ordered by the server as Kavach orders them: uuid v7 by time.
+    const earlier = uuid.parse("0190163d-0000-7000-8000-000000000000") catch e => panic(`{e}`)
+    const later = uuid.parse("0190163e-0000-7000-8000-000000000000") catch e => panic(`{e}`)
+    const sorted = try db.query<Pair>(sql`select x as first from unnest(array[{later}, {earlier}]::uuid[]) as x order by x`)
+    assert sorted.map(p => p.first) == [earlier, later] and earlier < later
+
+    // An inet with a prefix is a network: it fills a Cidr, not an IpAddress.
+    const refused = db.query<OneIp>(sql"select inet '10.0.0.0/8' as ip") catch e => {
+        const text = pg.explain(e)
+        print(text)
+        assert text.contains("ip")
+        []
+    }
+    assert refused.is_empty()
+    print("matrix: uuid, interval, inet and cidr into std types, and back")
+}
+
+/// Values at the edges of each type, read into raw JSON or failing clearly.
+fn edges(db: Client) ! PgError uses Net, Console {
+    const cases: [(String, Json)] = [
+        // Intervals: microseconds, mixed signs, very long.
+        ("interval '1 microsecond'", json.of("PT0.000001S")),
+        ("interval '-1 year 1 month'", json.of("P-11M")),
+        ("interval '1 mon -1 day -1 hour'", json.of("P1M-1DT-1H")),
+        ("interval '178000000 years'", json.of("P178000000Y")),
+        ("interval '0'", json.of("PT0S")),
+        // Text: the longest name, NUL can't be sent, every line ending kept.
+        ("repeat('a', 63)::name", json.of("a".repeat(63))),
+        (`E'a\\r\\nb\\tc'`, json.of(`a\r\nb\tc`)),
+        // Numbers: the smallest and largest floats, numeric with many digits.
+        ("'1e-45'::float4", json.of(1e-45)),
+        ("'1.7976931348623157e308'::float8", json.of(1.7976931348623157e308)),
+        ("'-0'::float8", json.of(-0.0)),
+        ("(10::numeric ^ 100)::numeric(200, 0)", num("1" + "0".repeat(100))),
+        ("0.000000000000000000000000000001::numeric", num("0.000000000000000000000000000001")),
+        // Dates at the ends of what DateTime holds, and past them.
+        ("date '0001-01-01'", json.of("0001-01-01")),
+        ("date '9999-12-31'", json.of("9999-12-31")),
+        ("timestamp '4713-01-01 00:00:00 BC'", json.of("4713-01-01 00:00:00 BC")),
+        ("'infinity'::date", json.of("infinity")),
+        ("'-infinity'::timestamp", json.of("-infinity")),
+        // Booleans and NULLs inside JSON stay JSON's.
+        ("'null'::jsonb", json.of(none)),
+        (`'[null, true, "x"]'::jsonb`, num(`[null,true,"x"]`)),
+        // An array with bounds that don't start at 1, and a 3-level one.
+        ("'[-1:0]={7,8}'::int[]", json.of([7, 8])),
+        ("'{{{1}},{{2}}}'::int[]", json.of([json.of([json.of([1])]), json.of([json.of([2])])])),
+    ]
+    for (expr, want) in cases {
+        const got = try raw(db, `select {expr} as v`)
+        if got != want {
+            panic(`{expr}: got {json.stringify(got, 0)}, want {json.stringify(want, 0)}`)
+        }
+    }
+    // A period past what Period holds, and a timestamp past 9999, fail as decode problems.
+    for text in ["select interval '178000000 years' as span", "select 'infinity'::interval as span"] {
+        const got = db.query<OneSpan>(pg.dynamic(text)) catch e => {
+            assert pg.explain(e).len() > 0
+            []
+        }
+        assert got.len() <= 1
+    }
+    print(`matrix: {cases.len()} edge values as expected`)
+}

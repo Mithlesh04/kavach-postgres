@@ -1,0 +1,78 @@
+// Queries checked against a schema file: what is found, and what must not
+// be (functions, subqueries, names a `with` makes, the system's schemas).
+
+fn file() -> String {
+    `
+    create table orders (id bigint primary key, item text not null, "Owner" text, constraint qty_positive check (id > 0));
+    create unlogged table if not exists app.visits (who int, at timestamptz);
+    create view open_orders as select id from orders;
+    alter table orders add column if not exists note text;
+    `
+}
+
+test "what a schema file creates" {
+    const t = tables(file())
+    assert t["orders"] == ["id", "item", "Owner", "note"]
+    assert t["visits"] == ["who", "at"]
+    assert t["open_orders"] == []
+    assert t.len() == 3
+}
+
+test "queries that fit the schema have no problems" {
+    const cases = [
+        "select id, item from orders where id = $1",
+        "select * from app.visits v join orders o on o.id = v.who",
+        "select * from open_orders",
+        "select * from ORDERS",
+        "select extract(year from at) from visits",
+        "select substring(item from 1 for 2), trim(both from item) from orders",
+        "select * from generate_series(1, 3)",
+        "select * from (select 1) as x",
+        "with recent as (select * from orders) select * from recent",
+        "select * from pg_catalog.pg_class",
+        "select * from information_schema.tables",
+        `insert into orders (id, item, "Owner", note) values ($1, $2, $3, $4)`,
+        "update orders set item = $1, note = (select 'x') where id = $2",
+        "update orders as o set item = $1 from visits where o.id = visits.who",
+        "delete from orders where id in (select who from visits)",
+        "copy orders from stdin",
+        "table orders",
+        "create table archive (id int)",
+        "select 1",
+    ]
+    for sql in cases {
+        assert (sql, check(sql, file())) == (sql, [])
+    }
+}
+
+test "each name the schema lacks is found where it is" {
+    // The SQL, where the first problem starts, words of its message, its hint.
+    const cases: [(String, Int, String, String)] = [
+        ("select id from ordrs", 15, `no table "ordrs"`, `did you mean "orders"?`),
+        ("select * from orders join vists on true", 26, `no table "vists"`, `did you mean "visits"?`),
+        ("select * from app.vists", 14, `no table "vists"`, `did you mean "visits"?`),
+        ("insert into ordrs (id) values (1)", 12, `no table "ordrs"`, `did you mean "orders"?`),
+        ("update ordrs set id = 1", 7, `no table "ordrs"`, `did you mean "orders"?`),
+        ("delete from nothing_like_it", 12, `no table "nothing_like_it"`, "create it in db/schema.sql, or check its name"),
+        ("select * from (select * from ordrs) x", 29, `no table "ordrs"`, `did you mean "orders"?`),
+        ("insert into orders (id, itme) values (1, 'a')", 24, `no column "itme" in table "orders"`, `did you mean "item"?`),
+        ("insert into orders (id, owner) values (1, 'a')", 24, `no column "owner" in table "orders"`, `did you mean "Owner"?`),
+        ("update orders set notes = $1 where id = $2", 18, `no column "notes" in table "orders"`, `did you mean "note"?`),
+        (`select * from "Orders"`, 14, `no table "Orders"`, `did you mean "orders"?`),
+    ]
+    for (sql, at, words, hint) in cases {
+        const found = check(sql, file())
+        assert (sql, found.len() >= 1) == (sql, true)
+        assert (sql, found[0].at, found[0].message.contains(words), found[0].hint) == (sql, at, true, hint)
+    }
+}
+
+test "no schema file, or one with no tables, checks nothing" {
+    for schema in ["", "-- nothing yet", "create index on orders (id)"] {
+        assert (schema, check("select * from anything", schema)) == (schema, [])
+    }
+}
+
+test "every wrong name is found, not only the first" {
+    assert check("insert into orders (itme, nte) select who from vists", file()).len() == 3
+}

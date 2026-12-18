@@ -1,0 +1,90 @@
+// Through PgBouncer in transaction mode (README.md says how to start one):
+// without `via_pooler` the pooler refuses a startup setting, and the hint
+// says what to do; with it, prepared queries, unnamed ones, transactions
+// and a pool shared by tasks work, and migrations are refused.
+
+use pg
+use pg.{sql, script}
+use pg.{Settings, PgError, Step}
+use pg.migrations.{Migration}
+use std.fs
+use std.json
+use story
+
+type One {
+    n: Int
+}
+
+fn through(secret password: String, port: Int, pooler: Bool, statements: Int) -> Settings {
+    Settings(address: `127.0.0.1:{port}`, user: "kv", password: password, database: "kv", tls: false, via_pooler: pooler, statements: statements)
+}
+
+fn lookups(p: pg.Pool, n: Int) -> Int ! PgError uses Net {
+    const db = try p.take()
+    let sum = 0
+    for i in 0..n {
+        const rows = db.query<One>(sql"select $1::int as n", [json.of(i)]) catch e => {
+            p.give(db)
+            fail e
+        }
+        sum += rows[0].n
+    }
+    p.give(db)
+    sum
+}
+
+pub fn run(secret password: String, port: Int) ! PgError uses Net, Console {
+    story.connect_refused(through(password, port, false, 256), "via_pooler")
+    for statements in [256, 0] {
+        const db = try pg.connect(through(password, port, true, statements))
+        for i in 0..5 {
+            assert (try db.query<One>(sql"select $1::int as n", [json.of(i)]))[0].n == i
+        }
+        assert (try pg.transaction(db, tx => (try tx.query<One>(sql"select 7 as n", []))[0].n)) == 7
+        const answers = try db.batch([Step(sql: sql"select $1::int as n", params: [json.of(8)]), Step(sql: sql"select 9 as n")])
+        assert (try answers[1].rows_as<One>()) == [One(n: 9)]
+        db.close()
+    }
+    const p = try pg.pool(through(password, port, true, 256), size: 3)
+    let tasks: [Task<Int>] = []
+    for _ in 0..8 {
+        tasks.push(spawn lookups(p, 20))
+    }
+    for t in tasks {
+        assert (t.wait() catch e => panic(`{e}`)) == 190
+    }
+    const db = try p.take()
+    const refused = pg.migrate(db, [Migration(version: 1, name: "x", sql: script"select 1")]) catch e => {
+        print(pg.explain(e))
+        -1
+    }
+    assert refused == -1
+    p.give(db)
+    print("bouncer: all good")
+}
+
+/// The checks when `PG_TEST_BOUNCER_PORT` names PgBouncer's port; skipped
+/// otherwise. With `PG_TEST_BOUNCER_ROOTS`, the authority of the pooler's
+/// TLS certificate, also over TLS.
+pub fn maybe(secret password: String) uses Net, Console, Env, Fs {
+    const text = reveal(env("PG_TEST_BOUNCER_PORT") catch _ => "")
+    if text.is_empty() {
+        print("bouncer: skipped (set PG_TEST_BOUNCER_PORT, see README.md)")
+        return
+    }
+    const port = Int(text) catch _ => panic("PG_TEST_BOUNCER_PORT isn't a number")
+    run(password, port) catch e => panic(pg.explain(e))
+    const roots_path = reveal(env("PG_TEST_BOUNCER_ROOTS") catch _ => "")
+    if not roots_path.is_empty() {
+        const roots = fs.read_text(roots_path) catch e => panic(`can't read {roots_path}: {e}`)
+        over_tls(password, port, roots) catch e => panic(pg.explain(e))
+    }
+}
+
+/// TLS to the pooler, asked for first: PgBouncer doesn't take direct TLS.
+fn over_tls(secret password: String, port: Int, roots: String) ! PgError uses Net, Console {
+    const db = try pg.connect(through(password, port, true, 256) with { address: `localhost:{port}`, tls: true, roots: roots })
+    assert (try db.query<One>(sql"select 1 as n", []))[0].n == 1
+    db.close()
+    print("bouncer: TLS through the pooler")
+}

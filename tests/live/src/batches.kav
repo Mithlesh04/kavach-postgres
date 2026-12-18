@@ -1,0 +1,216 @@
+// Batches (several statements in one round trip), COPY TO, and a pool that
+// stays busy.
+
+use pg
+use pg.{sql, script}
+use pg.{Settings, PgError, Client, Step}
+use std.json
+use std.time
+use story
+use types
+
+type Count {
+    n: Int
+}
+
+fn settings(secret password: String, statements: Int) -> Settings {
+    Settings(address: "127.0.0.1:55432", user: "kv", password: password, database: "kv", tls: false, statements: statements)
+}
+
+fn insert(id: Int) -> Step {
+    Step(sql: sql"insert into batched (id) values ($1)", params: [json.of(id)])
+}
+
+fn count() -> Step {
+    Step(sql: sql"select count(*)::int as n from batched")
+}
+
+/// `steps` must fail at statement `index`, with `part` in the explanation.
+fn fails_at(db: Client, steps: [Step], index: Int, part: String) uses Net, Console {
+    const got = db.batch(steps) catch e => {
+        const i = match e {
+            PgError.Step(i, _) => i,
+            _ => -1,
+        }
+        assert i == index
+        story.shows(e, steps[index].sql, part)
+        return
+    }
+    panic(`expected the batch to fail, got {got.len()} answers`)
+}
+
+fn batches(db: Client) ! PgError uses Net, Console {
+    try db.script(script"create temp table batched (id int primary key, note text)")
+    assert (try db.batch([])).is_empty()
+    const answers = try db.batch([insert(1), insert(2), count()])
+    assert answers.len() == 3
+    assert answers[0].changed() == 1
+    assert (try answers[2].rows_as<Count>()) == [Count(n: 2)]
+    // One failure keeps nothing of the batch.
+    fails_at(db, [insert(3), insert(1)], 1, "23505")
+    assert (try db.query<Count>(count().sql))[0].n == 2
+    // Found wrong before anything is sent.
+    fails_at(db, [insert(4), Step(sql: pg.dynamic("selec 1"))], 1, "selec")
+    assert (try db.query<Count>(count().sql))[0].n == 2
+    // Too large for one round trip.
+    const big = "x".repeat(30_000)
+    const steps = [0, 1, 2].map(i => Step(sql: sql"update batched set note = $1 where id = $2", params: [json.of(big), json.of(i)]))
+    const n = db.batch(steps) catch e => {
+        story.shows(e, none, "a batch of")
+        []
+    }
+    assert n.is_empty()
+    // Inside a transaction, which a failed batch rolls back.
+    const _ = try pg.transaction(db, tx => try tx.batch([insert(5), insert(6)]))
+    const failed = pg.transaction(db, tx => try tx.batch([insert(7), insert(5)])) catch _ => []
+    assert failed.is_empty()
+    assert (try db.query<Count>(count().sql))[0].n == 4
+    // A prepared query made stale by a change of its table is prepared again.
+    try db.script(script"create temp table staled (a int)")
+    const before = try db.batch([Step(sql: sql"select * from staled"), count()])
+    assert before[1].rows.len() == 1
+    try db.script(script"alter table staled add column b int")
+    const after = try db.batch([Step(sql: sql"select * from staled"), count()])
+    assert (try after[1].rows_as<Count>()) == [Count(n: 4)]
+    // New statements are prepared together, in one round trip. When the
+    // server refuses one, the error names its step, and those before it
+    // stay prepared: using one again must not fail.
+    const first = sql"select 41 + 1 as n"
+    fails_at(db, [Step(sql: first), Step(sql: sql"select n from no_such_table"), Step(sql: sql"select 2 as n")], 1, "42P01")
+    assert (try db.query<Count>(first))[0].n == 42
+    const three = try db.batch([Step(sql: sql"select 3 as n"), Step(sql: sql"select 4 as n"), Step(sql: sql"select 3 as n")])
+    assert (try three[1].rows_as<Count>()) == [Count(n: 4)] and (try three[2].rows_as<Count>()) == [Count(n: 3)]
+    print("batches: one round trip, all or none, checked first")
+}
+
+/// A batch on a connection with no statement cache, or one too small for
+/// the batch: the statements travel whole.
+fn uncached(secret password: String, statements: Int) ! PgError uses Net, Console {
+    const db = try pg.connect(settings(password, statements))
+    const answers = try db.batch([Step(sql: sql"select 1 as n"), Step(sql: sql"select $1::int as n", params: [json.of(2)]), Step(sql: sql"select 3 as n")])
+    assert (try answers[1].rows_as<Count>()) == [Count(n: 2)]
+    assert (try answers[2].rows_as<Count>()) == [Count(n: 3)]
+    try types.lists(db)
+    try types.blobs(db)
+    db.close()
+}
+
+fn copying_out(db: Client) ! PgError uses Net, Console {
+    try db.script(script"create temp table out_rows (id int, note text)")
+    const rows = [[json.of(1), json.of(`a\tb`)], [json.of(2), json.of(none)], [json.of(3), json.of(`line\nbreak \\ slash`)]]
+    assert (try db.copy_in("out_rows", ["id", "note"], rows)) == 3
+    const back = try db.copy_out("out_rows", ["id", "note"])
+    assert back == [["1", `a\tb`], ["2", none], ["3", `line\nbreak \\ slash`]]
+    const missing = db.copy_out("missing", ["id"]) catch e => {
+        story.shows(e, none, "42P01")
+        []
+    }
+    assert missing.is_empty()
+    story.refused(db, sql"copy out_rows to stdout", [], "copy_out")
+    assert (try db.query<Count>(sql"select 1 as n")).len() == 1
+    print("copy out: rows back as written")
+}
+
+/// Whether taking from `p` gave up after a short wait.
+fn take_busy(p: pg.Pool) -> Bool uses Net, Console {
+    const extra = p.take(within: 200.ms) catch e => {
+        story.shows(e, none, "stayed taken")
+        return true
+    }
+    p.give(extra)
+    false
+}
+
+/// Whether pinging through `p` gave up after a short wait.
+fn ping_busy(p: pg.Pool) -> Bool uses Net {
+    p.ping(within: 200.ms) catch e => return match e {
+        PgError.Busy(_) => true,
+        _ => false,
+    }
+    false
+}
+
+fn busy(secret password: String) ! PgError uses Net, Console {
+    const p = try pg.pool(settings(password, 256), size: 1)
+    const held = try p.take()
+    assert take_busy(p)
+    assert ping_busy(p)
+    p.give(held)
+    try p.ping(within: 1.seconds)
+    assert not take_busy(p)
+    print("pool: a bounded wait fails with Busy")
+}
+
+/// Connections the server closed while they sat idle in a pool (a
+/// restart, an idle timeout) are replaced on `take`: no task sees an error.
+fn server_closed(secret password: String) ! PgError uses Net, Console, Clock {
+    const p = try pg.pool(settings(password, 256), size: 3)
+    const held = [try p.take(), try p.take(), try p.take()]
+    let pids: [Json] = []
+    for db in held {
+        pids.push(json.of((try db.query<Count>(sql"select pg_backend_pid() as n"))[0].n))
+    }
+    for db in held {
+        p.give(db)
+    }
+    const killer = try pg.connect(settings(password, 256))
+    for pid in pids {
+        const _ = try killer.exec(sql"select pg_terminate_backend($1)", [pid])
+    }
+    killer.close()
+    time.sleep(1_200.ms)
+    for _ in 0..6 {
+        const db = try p.take(within: 5.seconds)
+        const n = (try db.query<Count>(sql"select 1 as n"))[0].n
+        p.give(db)
+        assert n == 1
+    }
+    print("pool: connections the server closed are replaced unseen")
+}
+
+/// `using` gives the connection back after the work, after a failure, and
+/// when its task is cancelled: on a pool of one, each next `using` gets it.
+fn using(secret password: String) ! PgError uses Net, Console, Clock {
+    const p = try pg.pool(settings(password, 256), size: 1)
+    assert (try p.using<Int>(db => (try db.query<Count>(sql"select 1 as n"))[0].n)) == 1
+    const failed = p.using<Int>(db => try db.exec(sql"select nope")) catch e => {
+        story.shows(e, none, "42703")
+        -1
+    }
+    assert failed == -1
+    assert (try p.using<Int>(db => (try db.query<Count>(sql"select 2 as n"))[0].n, within: 1.seconds)) == 2
+    const stuck = spawn p.using<Int>(db => try db.exec(sql"select pg_sleep(30)"))
+    time.sleep(500.ms)
+    stuck.cancel()
+    assert (try p.using<Int>(db => (try db.query<Count>(sql"select 3 as n"))[0].n, within: 5.seconds)) == 3
+    print("pool: using gives the connection back, after a failure and a cancel too")
+}
+
+/// A cache of 3: a batch's new statements make room by forgetting older
+/// ones, never one the batch itself uses.
+fn tight(secret password: String) ! PgError uses Net, Console {
+    const db = try pg.connect(settings(password, 3))
+    const a = Step(sql: sql"select 1 as n")
+    const b = Step(sql: sql"select 2 as n")
+    const c = Step(sql: sql"select 3 as n")
+    const d = Step(sql: sql"select 4 as n")
+    for round in [[a, b], [c, d, a], [b, c, d], [d, a, b], [a, b, c]] {
+        const answers = try db.batch(round)
+        for (i, s) in round.enumerate() {
+            assert (try answers[i].rows_as<Count>()) == (try db.query<Count>(s.sql))
+        }
+    }
+    db.close()
+    print("batches: a full cache makes room for a batch's new statements")
+}
+
+pub fn run(secret password: String, db: Client) ! PgError uses Net, Console, Clock {
+    try batches(db)
+    try uncached(password, 0)
+    try uncached(password, 1)
+    try tight(password)
+    try copying_out(db)
+    try busy(password)
+    try server_closed(password)
+    try using(password)
+}

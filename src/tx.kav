@@ -1,0 +1,50 @@
+// Transactions: begin, then commit or roll back; a savepoint when already
+// inside one.
+
+use pg
+use pg.{Client, PgError}
+
+/// Runs `work` in a transaction: committed when it succeeds, rolled back
+/// when it fails, or when a statement inside failed even though `work`
+/// caught the error (PostgreSQL then answers COMMIT with ROLLBACK).
+/// Inside another transaction it is a savepoint, so only its own work is
+/// undone.
+pub(out) fn within<T>(db: Client, work: fn(Client) -> T ! PgError uses Net) -> T ! PgError uses Net {
+    if db.status() == "E" {
+        fail PgError.RolledBack(reason: "the transaction this one is inside already failed")
+    }
+    const nested = db.status() == "T"
+    const _ = try db.run(if nested { "savepoint kv_tx" } else { "begin" }, [])
+    const result = work(db) catch e => {
+        undo(db, nested)
+        fail e
+    }
+    if db.status() == "E" {
+        undo(db, nested)
+        fail PgError.RolledBack(reason: "a statement inside the transaction failed, so nothing was committed")
+    }
+    if nested {
+        const _ = try db.run("release savepoint kv_tx", [])
+        return result
+    }
+    if (try db.run("commit", [])).tag != "COMMIT" {
+        fail PgError.RolledBack(reason: "the server rolled the transaction back instead of committing it")
+    }
+    result
+}
+
+/// Rolls back what the transaction did, keeping any outer transaction.
+fn undo(db: Client, nested: Bool) uses Net {
+    if nested {
+        quietly(db, "rollback to savepoint kv_tx")
+        quietly(db, "release savepoint kv_tx")
+    } else {
+        quietly(db, "rollback")
+    }
+}
+
+/// Runs the package's own fixed SQL, ignoring a failure: the connection
+/// is then broken, and its status says so.
+fn quietly(db: Client, sql: String) uses Net {
+    const _ = db.run(sql, []) catch _ => return
+}

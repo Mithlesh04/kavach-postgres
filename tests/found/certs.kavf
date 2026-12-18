@@ -1,0 +1,3 @@
+// Found by `kavach test` (spec 11.4). Generated: commit it, never edit it.
+element(Bytes(0d0a0d0a), 9223372036854775806)
+sample([-1])

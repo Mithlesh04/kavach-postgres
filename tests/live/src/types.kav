@@ -1,0 +1,153 @@
+// Values of each common type, as they come back: limits, NaN and
+// infinities, exact numerics, empty text against NULL, Unicode, bytea,
+// arrays, JSON. Each is read as raw JSON and compared.
+
+use pg
+use pg.{sql, script}
+use pg.{PgError, Client}
+use std.json
+use std.time.{Date, DateTime, Time}
+
+type Raw {
+    v: Json
+}
+
+/// What `select <expr> as v` gives, as compact JSON text.
+fn value(db: Client, expr: String) -> String ! PgError uses Net {
+    json.stringify((try db.query<Raw>(pg.dynamic(`select {expr} as v`), []))[0].v, 0)
+}
+
+pub fn run(db: Client) ! PgError uses Net, Console {
+    const cases = [
+        ("(-32768)::int2", "-32768"),
+        ("(-2147483648)::int4", "-2147483648"),
+        ("(-9223372036854775808)::int8", "-9223372036854775808"),
+        ("9223372036854775807::int8", "9223372036854775807"),
+        ("4294967295::oid", "4294967295"),
+        ("'NaN'::float8", `"NaN"`),
+        ("'Infinity'::float8", `"Infinity"`),
+        ("'-Infinity'::float4", `"-Infinity"`),
+        ("'NaN'::numeric", `"NaN"`),
+        ("1.000::numeric", "1.000"),
+        ("'1000000000000000000000000000000000000000000000000000000000000'::numeric", "1000000000000000000000000000000000000000000000000000000000000"),
+        ("''::text", `""`),
+        ("null::text", "null"),
+        ("'😀 é'::text", `"😀 é"`),
+        ("'infinity'::timestamptz", `"infinity"`),
+        ("timestamptz '2024-01-02 03:04:05.5+05:30'", `"2024-01-01T21:34:05.5+00:00"`),
+        ("timestamp '2024-01-02 03:04:05'", `"2024-01-02T03:04:05"`),
+        ("decode('00ff', 'hex')", `"AP8="`),
+        ("interval '1 year 2 months 3 days 04:05:06.5'", `"P1Y2M3DT4H5M6.5S"`),
+        ("interval '-1 day'", `"P-1D"`),
+        ("array[interval '1 hour', null]", `["PT1H",null]`),
+        ("array[time '01:02:03', null]", `["01:02:03",null]`),
+        ("array[inet '10.0.0.1', '::1'::inet]", `["10.0.0.1","::1"]`),
+        ("array['x'::name]", `["x"]`),
+        ("array['<a/>'::xml]", `["<a/>"]`),
+        ("array[1, null, 3]", "[1,null,3]"),
+        ("array['a b', 'c,d', null]", `["a b","c,d",null]`),
+        ("'[0:1]={7,8}'::int[]", "[7,8]"),
+        (`'\{"a": [1, 2]}'::jsonb`, `\{"a":[1,2]}`),
+        ("true", "true"),
+    ]
+    for (expr, want) in cases {
+        const got = try value(db, expr)
+        if got != want {
+            panic(`{expr}: got {got}, want {want}`)
+        }
+    }
+    print(`types: {cases.len()} values as expected`)
+    try moments(db)
+    try lists(db)
+    try blobs(db)
+    try blob_checks(db)
+}
+
+type Moments {
+    day: Date
+    at: Time
+    local: DateTime
+    utc: DateTime
+    days: [Date]
+}
+
+type Later {
+    utc: DateTime
+}
+
+/// Dates, times and timestamps into `std.time` values, and back as
+/// parameters; `infinity` fails with a clear problem.
+fn moments(db: Client) ! PgError uses Net, Console {
+    const q = sql`
+        select date '2024-01-02' as day, time '03:04:05.123' as at, timestamp '2024-01-02 03:04:05.5' as local,
+            timestamptz '2024-01-02 03:04:05+05:30' as utc, array[date '2024-01-02', date '2024-02-29'] as days
+        `
+    const m = (try db.query<Moments>(q))[0]
+    assert m.day.iso() == "2024-01-02"
+    assert m.at.iso() == "03:04:05.123"
+    assert m.local.iso() == "2024-01-02T03:04:05.500"
+    assert m.utc.iso() == "2024-01-01T21:34:05"
+    assert m.days.map(d => d.iso()) == ["2024-01-02", "2024-02-29"]
+    const back = try db.query<Moments>(sql"select $1::date as day, $2::time as at, $3::timestamp as local, $4::timestamptz as utc, $5::date[] as days", [json.of(m.day), json.of(m.at), json.of(m.local), json.of(m.utc), json.of(m.days)])
+    assert back[0].utc.iso() == m.utc.iso() and back[0].local.iso() == m.local.iso() and back[0].at.iso() == m.at.iso()
+    const never = db.query<Later>(sql"select 'infinity'::timestamptz as utc") catch e => {
+        const text = pg.explain(e)
+        print(text)
+        assert text.contains("date and time such as")
+        []
+    }
+    assert never.is_empty()
+    print("types: dates, times and timestamps into std.time values, and back")
+}
+
+type Words {
+    words: [String?]
+    grid: [[Int]]
+    n: Int
+}
+
+/// Lists as parameters: PostgreSQL arrays, quotes, backslashes and NULLs
+/// kept; `= any($1)`; nested arrays; JSON text for jsonb.
+pub fn lists(db: Client) ! PgError uses Net, Console {
+    const words = [json.of(`a "b"`), json.of("c\d"), json.of(none), json.of("{e,f}")]
+    const q = sql"select $1::text[] as words, $2::int[][] as grid, (select count(*)::int from unnest(array[1, 2, 3]) x where x = any($3)) as n"
+    const got = (try db.query<Words>(q, [json.of(words), json.of([[1, 2], [3, 4]]), json.of([1, 3])]))[0]
+    assert got.words == [`a "b"`, "c\d", none, "{e,f}"]
+    assert got.grid == [[1, 2], [3, 4]] and got.n == 2
+    const doc = try db.query<Words>(sql"select array[]::text[] as words, array[]::int[] as grid, jsonb_array_length($1::jsonb) as n", [json.of([1, 2, 3])])
+    assert doc[0].n == 3
+    print("types: lists as parameters")
+}
+
+type Blob {
+    data: Bytes
+    size: Int
+    parts: [Bytes?]
+}
+
+type BlobText {
+    data: String
+}
+
+/// `bytea` both ways: a `Bytes` parameter (base64 in JSON) is stored as
+/// its bytes, and a `bytea` column fills a `Bytes` field; hex text passes
+/// as written.
+pub fn blobs(db: Client) ! PgError uses Net, Console {
+    const q = sql"select $1::bytea as data, octet_length($1::bytea) as size, $2::bytea[] as parts"
+    const bytes = Bytes([0, 255, 104, 105])
+    const got = (try db.query<Blob>(q, [json.of(bytes), json.of([json.of(Bytes([104, 105])), json.of(none)])]))[0]
+    assert got.data == bytes and got.size == 4 and got.parts == [Bytes([104, 105]), none]
+    const hex = (try db.query<Blob>(q, [json.of("\x6869"), json.of([])]))[0]
+    assert hex.data == Bytes([104, 105]) and hex.size == 2
+    const text = (try db.query<BlobText>(sql"select $1::bytea as data", [json.of(bytes)]))[0]
+    assert text.data == "AP9oaQ=="
+    print("types: bytea into Bytes, both ways")
+}
+
+/// `check` gives a `Bytes` field only `bytea` columns.
+fn blob_checks(db: Client) ! PgError uses Net, Console {
+    assert (try db.check<Blob>(sql"select $1::bytea as data, octet_length($1::bytea) as size, $2::bytea[] as parts")).is_empty()
+    const wrong = try db.check<Blob>(sql"select 'x'::text as data, 1 as size, null::bytea[] as parts")
+    assert wrong.any(p => not p.warning and p.message.contains("takes bytes"))
+    print("types: check gives a Bytes field only bytea")
+}
