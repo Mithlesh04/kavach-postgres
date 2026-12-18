@@ -6,7 +6,7 @@ If a rule here conflicts with a request, follow the request and say which rule i
 
 ## 1. Where things stand
 
-- `pg` is a PostgreSQL client written in [Kavach](https://github.com/mithlesh04/kavach), as a package any Kavach program can use. It is early: see the [to-do list](docs/todo.md).
+- `pg` is a PostgreSQL client written in [Kavach](https://github.com/mithlesh04/kavach), as a package any Kavach program can use. What comes next is in the [to-do list](docs/todo.md).
 - Test everything: `kavach test` at the root.
 - Test against real servers: `sh scripts/test-live.sh 17` (Windows: `powershell -File scripts/test-live.ps1 17`); see [tests/README.md](tests/README.md).
 - Check the repository: `sh scripts/check-repo.sh` (Windows: `powershell -File scripts/check-repo.ps1`).
@@ -34,7 +34,7 @@ If nothing fits, stop and ask. Don't create a new top-level folder without a dec
 
 ## 3. What pg depends on
 
-- **Kavach and its standard library only.** No other package, so any program can install pg alone.
+- **Kavach, its standard library and the copy of `sql` in `vendor/sql`.** Nothing is fetched, so any program can install pg alone. Never edit the copy: [decision 0005](docs/decisions/0005-a-copy-of-sql.md) says how to refresh it.
 - Every `pub` function declares the capabilities it uses. Database calls say `uses Net`; users grant it with `can = ["Net"]`.
 
 ## 4. Security rules

@@ -1,7 +1,5 @@
 # The exact source of each dependency (spec 10.12). Written by kavach: commit it, don't edit it.
 
 [[package]]
-name = "sql"
-git = "https://github.com/Mithlesh04/kavach-sql"
-commit = "2ca4870d0f30e8337b3b17018a288e2898b20de7"
-sha256 = "77de6309f661a2b8b3c96c5bc0e84fda224994cc78a310f047e14275c806421c"
+name = "pg_sql"
+path = "vendor/sql"

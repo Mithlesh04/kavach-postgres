@@ -5,7 +5,7 @@
 
 use lex
 use lex.{Token, TokenKind}
-use sql.fit
+use pg_sql.fit
 
 /// Every problem `sql` has that can be seen without a database: text,
 /// quoted names or comments never closed, brackets that don't match, a

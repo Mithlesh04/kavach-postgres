@@ -28,7 +28,7 @@ use lex.{Token}
 use syntax
 use schema
 use server.{ServerError}
-use sql.pool as sql_pool
+use pg_sql.pool as sql_pool
 use link
 use link.{Link}
 use tx

@@ -5,6 +5,7 @@ pg asks the Kavach maintainers for these. Each has a workaround until it lands. 
 | # | What | Effect on pg | Workaround |
 |---|---|---|---|
 | S2 | A cheaper way from a row to a record: `json.of` of a fresh `[String: Json]` map costs about 0.6 µs natively, 2–3 times building the map | Most of the cost of reading many rows (about 250,000 rows/s natively on Kavach 1c4ad5b) | None. `json.decode_fields` has landed; pg adopts it next ([to-do](todo.md) item 4) |
+| GD | A fetched package's own git dependency: refused on Kavach 1.0.1, though spec 10.12 allows it | A program that names pg by its URL didn't build while pg named kavach-sql by its own | A copy of `sql` in `vendor/sql` ([decision 0005](decisions/0005-a-copy-of-sql.md)). Fixed for Kavach 1.0.2, not released yet |
 | SF | A tag's schema file that may be missing: decision 0187 makes a missing `db/schema.sql` a compile error, so a package can't declare `schema` for programs that keep no schema file | `sql` can't check tables and columns while compiling | `db.check<T>` checks them against a live server. Decided 2026-12-08: a tag may write `schema? "…"`, and a missing file reaches the checker as `""`. Landed in round 7 (33eea8436); `sql` uses it (`check_query`, [src/schema.kav](../src/schema.kav)) |
 
 ## Landed

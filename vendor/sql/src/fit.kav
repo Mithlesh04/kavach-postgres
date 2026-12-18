@@ -1,0 +1,208 @@
+// Does a query's result fit the record its rows are read into? A driver
+// describes its result's columns in plain terms (the JSON each column's
+// values become), and this compares them with the record's JSON schema
+// (`json.schema<T>()`). Pure.
+
+use std.json
+
+/// A result column, as a driver describes it: its name, the JSON its
+/// values become (`boolean`, `integer`, `number`, `string`, `bytes` for
+/// binary data read as base64 text, `array`, or `any`), its type's name
+/// for messages, whether it may hold NULL (`none` when the driver can't
+/// tell), and the form of its text, as JSON Schema names it: `uuid`,
+/// `date`, `date-time`, `duration`, or `""` for plain text (`none` when
+/// the driver can't tell, as SQLite can't: then any text fits).
+pub(out) type Column {
+    pub name: String
+    pub kind: String
+    pub type_name: String
+    pub nullable: Bool? = none
+    pub format: String? = none
+}
+
+/// What a field takes: JSON kinds (`any` for all) and whether NULL fits.
+/// A `Bytes` field (base64 text in JSON) takes only `bytes`; a `String`
+/// field takes `bytes` too, as its base64. `formats`: the forms its text
+/// must have (a `Uuid` field's `uuid`); empty when any text fits.
+type Takes {
+    kinds: [String]
+    nullable: Bool
+    formats: [String] = []
+}
+
+/// The schemas `schema` is any of, however deep: an optional union's are
+/// an `anyOf` in an `anyOf`.
+fn parts(schema: Json) -> [Json] {
+    if let any_of = (schema.object() ?? {:}).get("anyOf") {
+        return (any_of.list() ?? []).flat_map(p => parts(p))
+    }
+    [schema]
+}
+
+fn takes(schema: Json) -> Takes {
+    let kinds: [String] = []
+    let nullable = false
+    let formats: [String] = []
+    let any_text = false
+    for part in parts(schema) {
+        const of = part.object() ?? {:}
+        const kind = (of.get("type") ?? json.of(none)).text() ?? "any"
+        if (of.get("contentEncoding") ?? json.of(none)).text() == "base64" {
+            kinds.push("bytes")
+        } else if kind == "null" {
+            nullable = true
+        } else {
+            kinds.push(kind)
+            // `{}` is a `Json` field's: any value, null too.
+            nullable = nullable or of.is_empty()
+            if kind == "number" {
+                kinds.push("integer")
+            } else if kind == "string" {
+                kinds.push("bytes")
+                if let f = (of.get("format") ?? json.of(none)).text() {
+                    formats.push(f)
+                } else {
+                    any_text = true
+                }
+            }
+        }
+    }
+    Takes(kinds: kinds, nullable: nullable, formats: if any_text { [] } else { formats })
+}
+
+/// Where `name` first appears in `sql` as a whole word, ignoring case, so
+/// a mark can go under it; 0 when it doesn't.
+pub(out) fn place(sql: String, name: String) -> Int
+    example place("select id, item from t", "item") == 11
+    example place("select items from t", "item") == 0
+{
+    const text = sql.lower()
+    const word = name.lower()
+    const cs = text.chars()
+    let from = 0
+    while from < cs.len() {
+        const at = from + (text[from:cs.len()].index_of(word) ?? return 0)
+        const end = at + word.len()
+        const before = at == 0 or not in_word(cs[at - 1])
+        const after = end >= cs.len() or not in_word(cs[end])
+        if before and after {
+            return at
+        }
+        from = at + 1
+    }
+    0
+}
+
+fn in_word(c: Char) -> Bool {
+    (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '_' or Int(c) >= 128
+}
+
+/// How many one-character changes turn `a` into `b`: an insertion, a
+/// deletion, a change, or two neighbours swapped (`itme` for `item`).
+pub(out) fn distance(a: String, b: String) -> Int
+    example distance("ordrs", "orders") == 1
+    example distance("itme", "item") == 1
+    example distance("", "abc") == 3
+    example distance("same", "same") == 0
+{
+    const x = a.chars()
+    const y = b.chars()
+    let before: [Int] = []
+    let row: [Int] = []
+    for j in 0..=y.len() {
+        row.push(j)
+    }
+    for i in 1..=x.len() {
+        let next: [Int] = [i]
+        for j in 1..=y.len() {
+            const cost = if x[i - 1] == y[j - 1] { 0 } else { 1 }
+            let d = (row[j] + 1).min(next[j - 1] + 1).min(row[j - 1] + cost)
+            if i > 1 and j > 1 and x[i - 1] == y[j - 2] and x[i - 2] == y[j - 1] {
+                d = d.min(before[j - 2] + 1)
+            }
+            next.push(d)
+        }
+        before = row
+        row = next
+    }
+    row[y.len()]
+}
+
+/// The name in `names` closest to `name`, if one is close enough to be a
+/// typo of it.
+pub(out) fn closest(name: String, names: [String]) -> String?
+    example closest("ordrs", ["orders", "users"]) == "orders"
+    example closest("zzz", ["orders"]) == none
+{
+    let best: String? = none
+    let best_d = (name.len() / 3).max(1) + 1
+    for n in names {
+        const d = distance(name.lower(), n.lower())
+        if d < best_d {
+            best = n
+            best_d = d
+        }
+    }
+    best
+}
+
+/// A JSON Schema text format in words, for messages.
+fn form_name(format: String) -> String
+    example form_name("uuid") == "a UUID"
+    example form_name("ipv4") == "ipv4 text"
+{
+    match format {
+        "uuid" => "a UUID",
+        "date" => "a date",
+        "date-time" => "a date and time",
+        "duration" => "a period",
+        _ => `{format} text`,
+    }
+}
+
+fn did_you_mean(name: String, names: [String]) -> String {
+    if let n = closest(name, names) {
+        return `did you mean "{n}"? `
+    }
+    ""
+}
+
+/// Every way `columns` don't fit the record described by `schema`. Fields
+/// without a column, and columns of the wrong kind, are errors; columns
+/// nothing reads, and NULLs a field can't hold, are warnings.
+pub(out) fn compare(sql: String, columns: [Column], schema: Json) -> [LiteralProblem] {
+    const top = schema.object() ?? {:}
+    const fields = (top.get("properties") ?? json.of(none)).object() ?? {:}
+    const required = ((top.get("required") ?? json.of(none)).list() ?? []).map(r => r.text() ?? "")
+    const names = columns.map(c => c.name)
+    let out: [LiteralProblem] = []
+    for (field, of) in fields {
+        if names.contains(field) {
+            continue
+        }
+        const hint = `{did_you_mean(field, names)}the result's columns are: {names.join(", ")}. Rename one with \`as {field}\``
+        if required.contains(field) {
+            out.push(LiteralProblem(at: 0, length: 6, message: `field \`{field}\` has no column named "{field}" in the result`, hint: hint))
+        } else {
+            out.push(LiteralProblem(at: 0, length: 6, message: `no column fills field \`{field}\`: it is always {if takes(of).nullable { "none, or its default" } else { "its default" }}`, hint: hint, warning: true))
+        }
+    }
+    for c in columns {
+        const at = place(sql, c.name)
+        const length = c.name.len().max(1)
+        const schema_of = fields.get(c.name) ?? {
+            out.push(LiteralProblem(at: at, length: length, message: `column "{c.name}" is read by nothing: the row type has no field \`{c.name}\``, hint: "remove it from the query, or add the field", warning: true))
+            continue
+        }
+        const t = takes(schema_of)
+        if c.kind != "any" and not t.kinds.contains("any") and not t.kinds.contains(c.kind) {
+            out.push(LiteralProblem(at: at, length: length, message: `column "{c.name}" is {c.type_name}, but field \`{c.name}\` takes {t.kinds.join(" or ")}`, hint: "change the field's type, or cast the column in the query"))
+        } else if (c.kind == "string" or c.kind == "bytes") and not t.formats.is_empty() and c.format != none and not t.formats.contains(c.format ?? "") {
+            out.push(LiteralProblem(at: at, length: length, message: `column "{c.name}" is {c.type_name}, but field \`{c.name}\` takes {t.formats.map(f => form_name(f)).join(" or ")}`, hint: "cast the column in the query to that type, or make the field a `String`"))
+        }
+        if (c.nullable ?? false) and not t.nullable {
+            out.push(LiteralProblem(at: at, length: length, message: `column "{c.name}" can be NULL, but field \`{c.name}\` isn't optional`, hint: `make the field optional (\`{c.name}: T?\`), or make sure the value is never NULL (NOT NULL, or coalesce)`, warning: true))
+        }
+    }
+    out
+}

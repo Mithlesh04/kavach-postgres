@@ -2,7 +2,7 @@
 // ones that can hold values. Pure.
 
 use syntax
-use sql
+use pg_sql as sql
 
 /// An error the server sent. `code` is the SQLSTATE (`23505`), `name` its
 /// condition name (`unique_violation`). `position` is where in the SQL the

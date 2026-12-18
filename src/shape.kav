@@ -8,7 +8,7 @@ use lex.{TokenKind}
 use wire.{Column}
 use arrays
 use pg.{Query, sql}
-use sql.fit
+use pg_sql.fit
 
 /// The JSON a column's values become when read (values.kav): `boolean`,
 /// `integer`, `number`, `string`, `bytes` (base64 text) for `bytea`, or

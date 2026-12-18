@@ -1,0 +1,71 @@
+// What every SQL driver shares: showing a problem (Kavach's built-in
+// `LiteralProblem`) under the SQL as the compiler shows errors. The submodules
+// hold the rest: `sql.fit` (does a result fit a record) and
+// `sql.migrations` (what to apply). Pure: no capabilities.
+
+/// `sql` with `problem` marked under it, as the compiler shows errors:
+///
+/// ```
+/// error: this text is never closed
+///   select 'open
+///          ^
+///   hint: end it with '
+/// ```
+pub(out) fn explain(sql: String, problem: LiteralProblem) -> String
+    example explain("select 'x", LiteralProblem(at: 7, length: 1, message: "m")) == `error: m\n  select 'x\n         ^`
+    example explain(`select 1\nfrom t`, LiteralProblem(at: 14, length: 1, message: "m", hint: "h")) == `error: m\n  from t\n       ^\n  hint: h`
+    example explain("", LiteralProblem(at: 0, length: 1, message: "m", warning: true)) == "warning: m"
+{
+    const level = if problem.warning { "warning" } else { "error" }
+    if sql.is_empty() {
+        return if problem.hint.is_empty() { `{level}: {problem.message}` } else { `{level}: {problem.message}\n  hint: {problem.hint}` }
+    }
+    let line_start = 0
+    for (i, c) in sql.chars().enumerate() {
+        if i >= problem.at {
+            break
+        }
+        if c == '\n' {
+            line_start = i + 1
+        }
+    }
+    const lines = sql[line_start:].lines()
+    const line = shown(if lines.is_empty() { "" } else { lines[0] })
+    const column = (problem.at - line_start).clamp(0, line.len())
+    let pad = ""
+    for c in line[:column].chars() {
+        pad += if c == '\t' { `\t` } else { " " }
+    }
+    const marks = "^".repeat(problem.length.clamp(1, (line.len() - column).max(1)))
+    let out = `{level}: {problem.message}\n  {line}\n  {pad}{marks}`
+    if not problem.hint.is_empty() {
+        out += `\n  hint: {problem.hint}`
+    }
+    out
+}
+
+/// A line of SQL as it is shown: control characters other than tabs become
+/// spaces, one for one, so the mark under it stays in place.
+pub(out) fn shown(line: String) -> String
+    example shown(`a\u{0}b`) == "a b"
+    example shown(`a\tb`) == `a\tb`
+{
+    let out = ""
+    for c in line.chars() {
+        out += if c != '\t' and (Int(c) < 32 or Int(c) == 127) { " " } else { `{c}` }
+    }
+    out
+}
+
+/// Text from a database with control characters (new lines, escapes)
+/// turned into spaces, so it can't forge lines in a log or move a
+/// terminal's cursor.
+pub(out) fn clean(text: String) -> String
+    example clean(`a\nb\u{1b}[2J`) == "a b [2J"
+{
+    let out = ""
+    for c in text.chars() {
+        out += if Int(c) < 32 or Int(c) == 127 { " " } else { `{c}` }
+    }
+    out
+}

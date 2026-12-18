@@ -1,0 +1,81 @@
+// Migrations: numbered SQL scripts, each applied once, in order, recorded
+// with a checksum. Pure and the same for every database: what to apply.
+// A driver runs the plan (pg.migrate, sqlite.migrate).
+
+use std.crypto
+
+/// One migration. `sql` may hold several statements. Most run inside a
+/// transaction, so a failure leaves nothing half done; set `transaction`
+/// to false for one that can't (`CREATE INDEX CONCURRENTLY`).
+pub(out) type Migration {
+    pub version: Int
+    pub name: String
+    pub sql: String
+    pub transaction: Bool = true
+}
+
+/// A migration the database says it applied.
+pub(out) type Applied {
+    pub version: Int
+    pub name: String
+    pub checksum: String
+}
+
+/// The SHA-256 of a migration's SQL, as hex: a migration may not change
+/// once applied.
+pub(out) fn checksum(m: Migration) -> String {
+    let out = ""
+    for b in crypto.sha256(m.sql.bytes()).to_list() {
+        const n = Int(b)
+        out += `{"0123456789abcdef"[n / 16:n / 16 + 1]}{"0123456789abcdef"[n % 16:n % 16 + 1]}`
+    }
+    out
+}
+
+fn problem(message: String, hint: String) -> LiteralProblem {
+    LiteralProblem(at: 0, length: 1, message: message, hint: hint)
+}
+
+/// The migrations still to apply, in order, or every reason not to apply
+/// any: versions not above 0, repeated or out of order; a migration whose
+/// SQL changed after it was applied; one the database has and the
+/// program doesn't (an older program on a newer database); one not yet
+/// applied below the newest applied one (added late, so it never ran
+/// against the database it was written for).
+pub(out) fn plan(migrations: [Migration], applied: [Applied]) -> [Migration] ! [LiteralProblem]
+    example plan([Migration(version: 1, name: "a", sql: "select 1")], []) == [Migration(version: 1, name: "a", sql: "select 1")]
+    example plan([Migration(version: 1, name: "a", sql: "x"), Migration(version: 2, name: "b", sql: "y")], [Applied(version: 2, name: "b", checksum: checksum(Migration(version: 2, name: "b", sql: "y")))]) fails [problem("migration 1 (a) isn't applied, but 2 is: it was added below the newest applied version", "give it a version above 2")]
+    example plan([Migration(version: 2, name: "b", sql: "x"), Migration(version: 1, name: "a", sql: "y")], []) fails [problem("migration 1 comes after 2", "list migrations in increasing order of version")]
+{
+    let problems: [LiteralProblem] = []
+    let last = 0
+    for m in migrations {
+        if m.version <= last {
+            problems.push(problem(if m.version < 1 { `migration {m.version}: versions start at 1` } else { `migration {m.version} comes after {last}` }, "list migrations in increasing order of version"))
+        }
+        last = last.max(m.version)
+    }
+    const known = migrations.map(m => m.version)
+    for a in applied {
+        if not known.contains(a.version) {
+            problems.push(problem(`the database has migration {a.version} ({a.name}), which this program doesn't know`, "run the program that has it, or remove the row from kavach_migrations by hand"))
+        }
+    }
+    const newest = applied.map(a => a.version).max() ?? 0
+    let todo: [Migration] = []
+    for m in migrations {
+        if let a = applied.find(a => a.version == m.version) {
+            if a.checksum != checksum(m) {
+                problems.push(problem(`migration {m.version} ({m.name}) changed after it was applied`, "never change an applied migration: add a new one"))
+            }
+        } else if m.version > 0 and m.version < newest {
+            problems.push(problem(`migration {m.version} ({m.name}) isn't applied, but {newest} is: it was added below the newest applied version`, `give it a version above {newest}`))
+        } else {
+            todo.push(m)
+        }
+    }
+    if not problems.is_empty() {
+        fail problems
+    }
+    todo
+}

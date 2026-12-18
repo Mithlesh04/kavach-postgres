@@ -6,8 +6,8 @@ use std.json
 use pg
 use pg.{Client, PgError, Script, script, sql}
 use errors
-use sql.migrations
-use sql.migrations.{Applied}
+use pg_sql.migrations
+use pg_sql.migrations.{Applied}
 
 /// One migration. `sql` may hold several statements. Most run inside a
 /// transaction, so a failure leaves nothing half done; set `transaction`

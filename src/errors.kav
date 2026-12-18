@@ -5,7 +5,7 @@ use pg.{PgError}
 use link.{LinkError}
 use auth.{AuthError}
 use server
-use sql
+use pg_sql as sql
 use std.json
 
 /// A connection's failure as a `PgError`. A connection the server closed

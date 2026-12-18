@@ -1,0 +1,86 @@
+// A pool: a fixed number of slots, each empty or holding an item that is
+// ready to use. Generic, so it knows nothing of connections: a driver
+// gives it how to open, check, reset and close one. Those are function
+// values, so the pool needs no capability: the driver that made them pays
+// for what they use (Kavach decision 0085), `Net` for pg, `Fs` for SQLite.
+//
+// The slots live in a channel (Kavach spec 9.4), which works across cores
+// and makes a task wait while every item is taken. `take` gives `Taken`,
+// so an empty slot (`none`) is never mistaken for a closed channel.
+
+/// A pool of `C`s, opened by a function that can fail with `E`.
+pub(out) type Pool<C, E> {
+    slots_in: Receiver<C?>
+    slots_out: Sender<C?>
+    open: fn() -> C ! E
+    check: fn(C) -> Bool
+    reset: fn(C) -> Bool
+    close: fn(C)
+
+    /// An item: an idle one, or a new one opened for an empty slot. Waits
+    /// while every item is taken. If opening fails, the slot stays empty
+    /// for the next `take` to try again.
+    pub fn take(self) -> C ! E {
+        const slot = match self.slots_in.take() {
+            Taken.Item(value) => value,
+            Taken.Closed => panic("the pool was closed"),
+        }
+        try self.fill(slot)
+    }
+
+    /// `take`, waiting at most `within` for a slot: `none` when every item
+    /// stayed taken that long.
+    pub fn take_within(self, within: Duration) -> C? ! E {
+        const got = self.slots_in.take().timeout(within) catch _ => return none
+        const slot = match got {
+            Taken.Item(value) => value,
+            Taken.Closed => panic("the pool was closed"),
+        }
+        try self.fill(slot)
+    }
+
+    /// The item in `slot` if `check` says it still works, or a new one
+    /// when the slot is empty or its item doesn't (it is closed).
+    fn fill(self, slot: C?) -> C ! E {
+        if let c = slot {
+            if self.check(c) {
+                return c
+            }
+            self.close(c)
+        }
+        const opened = self.open() catch e => {
+            self.slots_out.put(none)
+            fail e
+        }
+        opened
+    }
+
+    /// Gives `c` back. One that can't be used again (`reset` says so) is
+    /// closed, and its slot is left empty.
+    pub fn give(self, c: C) {
+        if self.reset(c) {
+            self.slots_out.put(c)
+        } else {
+            self.close(c)
+            self.slots_out.put(none)
+        }
+    }
+
+    /// Closes `c`, taken from this pool, and leaves its slot empty: for a
+    /// connection whose state is unknown, as when its task was cancelled.
+    pub fn discard(self, c: C) {
+        self.close(c)
+        self.slots_out.put(none)
+    }
+}
+
+/// A pool of `size` slots, all empty: items are opened when first taken.
+pub(out) fn make<C, E>(size: Int, open: fn() -> C ! E, check: fn(C) -> Bool, reset: fn(C) -> Bool, close: fn(C)) -> Pool<C, E>
+    require size >= 1 and size <= 10_000
+{
+    const (send, receive) = Channel<C?>(capacity: size)
+    for _ in 0..size {
+        send.put(none)
+    }
+    Pool(slots_in: receive, slots_out: send, open: open, check: check, reset: reset, close: close)
+}

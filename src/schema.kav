@@ -6,7 +6,7 @@
 
 use lex
 use lex.{Token, TokenKind}
-use sql.fit
+use pg_sql.fit
 
 /// The tables `schema` creates, by name, each with its columns. A view's
 /// columns aren't known, so its list is empty and its columns aren't

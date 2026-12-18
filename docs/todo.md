@@ -4,6 +4,7 @@ In order. Remove an item when it is done.
 
 1. **Rows through `json.decode_fields`** (Kavach S2): measure against today's ~250k rows/s, swapping the order of the two builds.
 2. **Types:** binary formats where they are faster.
+3. **pg without a copy of `sql`**, once a Kavach release installs dependencies of dependencies ([decision 0005](decisions/0005-a-copy-of-sql.md)).
 
 ## From the audit
 

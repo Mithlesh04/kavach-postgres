@@ -46,6 +46,5 @@ Each test file holds tables: a list of cases, checked in a loop, so that a failu
 
 On Kavach 1.0.1, 2026-12-18, everything passed:
 
-- the offline tests, on Windows;
-- the live tests on Windows, built natively against PostgreSQL 13 to 18 and interpreted against 17;
-- the live tests on Linux, interpreted against PostgreSQL 17, with the Unix socket and without the TLS, PgBouncer and network-cut parts.
+- the offline tests, on Windows and Linux;
+- the live tests, whole, built natively against PostgreSQL 13 to 18 and interpreted against 17, on Windows and Linux (the Unix socket on Linux only).

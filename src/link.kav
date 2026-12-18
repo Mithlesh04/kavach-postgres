@@ -9,7 +9,7 @@ use wire
 use wire.{Backend, Note}
 use read
 use server
-use sql
+use pg_sql as sql
 use std.time
 
 /// Why a connection failed. `Closed` holds the error fields the server

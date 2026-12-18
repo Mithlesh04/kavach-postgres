@@ -67,6 +67,8 @@ EOF
 openssl ca -batch -config ca.cnf -cert ca.crt -keyfile ca.key -extensions ext \
     -startdate 20200101000000Z -enddate 20200102000000Z \
     -in expired/server.csr -out expired/server.crt 2>/dev/null
+# PgBouncer reads the key as a user of its own.
+chmod a+r server/server.key
 cd "$root"
 
 # A server with TLS on, from the certificate folder `$2`, image `$3`, on port `$4`.

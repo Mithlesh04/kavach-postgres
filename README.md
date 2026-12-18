@@ -4,10 +4,10 @@ A PostgreSQL client for [Kavach](https://github.com/mithlesh04/kavach), written 
 
 ```toml
 [dependencies]
-pg = { git = "https://github.com/Mithlesh04/kavach-postgres", can = ["Net"] }
+pg = { git = "https://github.com/Mithlesh04/kavach-postgres", tag = "v1.0.0", can = ["Net"] }
 ```
 
-pg needs the `Net` capability, granted with `can = ["Net"]`. It depends on Kavach and on `sql`, what every SQL driver shares (the pool, showing a problem under the SQL, checking a result against a record, migration plans), from [kavach-sql](https://github.com/Mithlesh04/kavach-sql). pg is tested with Kavach 1.0.1.
+pg needs the `Net` capability, granted with `can = ["Net"]`. It depends on Kavach and on `sql`, what every SQL driver shares (the pool, showing a problem under the SQL, checking a result against a record, migration plans), from [kavach-sql](https://github.com/Mithlesh04/kavach-sql), which pg carries a copy of. pg is tested with Kavach 1.0.1.
 
 ```kavach
 use pg
@@ -291,6 +291,7 @@ The order of work is in [docs/todo.md](docs/todo.md).
 | `src/*.test.kav` | Tables of cases next to the modules: values, arrays, syntax, schema files, shapes, SASLprep, server messages, SCRAM, signing in ([tests/README.md](tests/README.md) lists them) |
 | [tests/](tests/README.md) | How pg is tested, and every combination covered; [tests/live/](tests/live/README.md) runs the checks against real servers |
 | [docs/](docs/README.md) | The audit, decisions, the to-do list, what pg needs from Kavach |
+| `vendor/sql/` | A copy of kavach-sql's `sql` package ([decision 0005](docs/decisions/0005-a-copy-of-sql.md)), not edited here |
 | [scripts/](scripts/README.md) | Repository checks and git hooks |
 
 ## Licence and contributing

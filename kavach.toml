@@ -1,10 +1,10 @@
 [package]
 name = "pg"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2026"
 
 [dependencies]
-sql = { git = "https://github.com/Mithlesh04/kavach-sql", dir = "packages/sql" }     # what every SQL driver shares
+pg_sql = { path = "vendor/sql" }     # what every SQL driver shares: a copy (docs/decisions/0005)
 
 [test]
 time_budget = "10s"     # PBKDF2 runs up to 100 000 rounds
