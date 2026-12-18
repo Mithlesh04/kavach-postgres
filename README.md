@@ -7,7 +7,7 @@ A PostgreSQL client for [Kavach](https://github.com/mithlesh04/kavach), written 
 pg = { git = "https://github.com/Mithlesh04/kavach-postgres", can = ["Net"] }
 ```
 
-pg needs the `Net` capability, granted with `can = ["Net"]`. It depends on Kavach and on `sql`, what every SQL driver shares (the pool, showing a problem under the SQL, checking a result against a record, migration plans), from the `kavach-sql` repository. **That repository isn't published yet:** until it is, `sql` is found by path, in a `kavach-sql` folder beside this one, so the line above doesn't work on its own. pg is tested with Kavach 1.0.1.
+pg needs the `Net` capability, granted with `can = ["Net"]`. It depends on Kavach and on `sql`, what every SQL driver shares (the pool, showing a problem under the SQL, checking a result against a record, migration plans), from [kavach-sql](https://github.com/Mithlesh04/kavach-sql). pg is tested with Kavach 1.0.1.
 
 ```kavach
 use pg
@@ -292,3 +292,9 @@ The order of work is in [docs/todo.md](docs/todo.md).
 | [tests/](tests/README.md) | How pg is tested, and every combination covered; [tests/live/](tests/live/README.md) runs the checks against real servers |
 | [docs/](docs/README.md) | The audit, decisions, the to-do list, what pg needs from Kavach |
 | [scripts/](scripts/README.md) | Repository checks and git hooks |
+
+## Licence and contributing
+
+[MIT](LICENSE): anyone may use, copy, change, publish and sell this code, in open or closed programs, as long as the licence text stays with it.
+
+Contributions are welcome: open an issue or a pull request. What you send is published under the same licence. [AGENTS.md](AGENTS.md) holds the rules and the checks to run first.
